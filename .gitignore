@@ -1,0 +1,26 @@
+# Broadcom's firmware and anything made from it
+*.bin
+*.hcd
+# builds
+build/
+/swrx/swrx
+/kmod/hdr/
+/kmod/build.log
+*.o
+*.ko
+*.mod.c
+*.cmd
+.tmp_versions/
+Module.symvers
+modules.order
+venv/
+__pycache__/
+# recordings: they show whatever your camera saw
+captures/
+*.cs16
+*.raw
+*.u32
+*.npt
+*.ppm
+# your own address and user name
+/dev/ssh.conf

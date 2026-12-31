@@ -1,0 +1,10 @@
+# cp dev/ssh.conf.example dev/ssh.conf      and fill in; ssh.conf stays out of git
+Host switch
+  HostName 192.168.55.1
+  User YOUR_USER_ON_THE_SWITCH
+  StrictHostKeyChecking accept-new
+  ControlMaster auto
+  ControlPath /tmp/swssh-%C
+  ControlPersist 4h
+  ServerAliveInterval 10
+  ConnectTimeout 10
