@@ -1,6 +1,6 @@
 // swrx: analog FPV on a Nintendo Switch's own wifi chip. Short captures (chip.h) are placed in one always-complete video frame
 // (stitch.h), which fpvDROID's decoder (GPL-2.0, native/dsp) turns into a picture for the page (web.h, ui/).
-//   swrx IFACE [--ui DIR] [--port 47800] [--lan] [--watch MHZ] [--replay PREFIX]
+//   swrx IFACE [--ui DIR] [--port 47800] [--lan] [--origin http://HOST:PORT] [--watch MHZ] [--replay PREFIX]
 #include "inherit.h"
 #include <algorithm>
 #include <pthread.h>
@@ -64,15 +64,17 @@ void spectrum(const Piece &p, std::vector<float> &out) {
 
 static View *g_view = nullptr; static std::atomic<double> g_radio{0};      // g_radio: radio time - now_s(), us
 int main(int argc, char **argv) {
-  std::string ifn = "wlp1s0", ui = "ui"; int port = 47800; bool lan = false; double first = 0; std::string replay;
+  std::string ifn = "wlp1s0", ui = "ui"; int port = 47800; bool lan = false; double first = 0; std::string replay, origin;
   for (int i = 1; i < argc; i++) { const std::string a = argv[i]; auto nx = [&] { return i + 1 < argc ? argv[++i] : ""; };
-    if (a == "--ui") ui = nx(); else if (a == "--port") port = atoi(nx()); else if (a == "--lan") lan = true; else if (a == "--watch") first = atof(nx()); else if (a == "--offset") g_off = atof(nx()); else if (a == "--replay") replay = nx(); else ifn = a; }
+    if (a == "--ui") ui = nx(); else if (a == "--port") port = atoi(nx()); else if (a == "--lan") lan = true; else if (a == "--origin") origin = nx(); else if (a == "--watch") first = atof(nx()); else if (a == "--offset") g_off = atof(nx()); else if (a == "--replay") replay = nx(); else ifn = a; }
   signal(SIGINT, on_signal); signal(SIGTERM, on_signal); signal(SIGPIPE, SIG_IGN);
   g_view = new View;      // never taken down: the program ends with _exit
   std::unique_ptr<Web> webp; try { webp = std::make_unique<Web>(ui, port, lan, [](const std::string &s) {
-    if (s.rfind("view ", 0) == 0) { int x = 0, y = 0, w = 0, h = 0; if (sscanf(s.c_str() + 5, "%d %d %d %d", &x, &y, &w, &h) == 4 && w <= 4096 && h <= 4096) g_view->place(x, y, w, h); return; }      // where the page has room for the picture
+    if (s.rfind("view ", 0) == 0) { std::istringstream in(s.substr(5)); int x, y, w, h; if (!(in >> x >> y >> w >> h) || w > 4096 || h > 4096) return;
+      std::vector<View::Box> holes; for (View::Box b; holes.size() < View::kHoles && in >> b.x >> b.y >> b.w >> b.h;) { const int r = std::min(b.x + std::min(b.w, 4096), w), u = std::min(b.y + std::min(b.h, 4096), h); b.x = std::max(b.x, 0); b.y = std::max(b.y, 0); b.w = r - b.x; b.h = u - b.y; if (b.w > 0 && b.h > 0) holes.push_back(b); }
+      g_view->place(x, y, w, h, std::move(holes)); return; }      // where the page has room for the picture
     if (s.rfind("flash ", 0) == 0) { g_view->flash = s == "flash 1"; return; }
-    std::lock_guard<std::mutex> l(g_m); if (g_cmd.size() < 32) g_cmd.push_back(s); g_cv.notify_all(); }); } catch (const std::exception &e) { fprintf(stderr, "%s\n", e.what()); return 1; }
+    std::lock_guard<std::mutex> l(g_m); if (g_cmd.size() < 32) g_cmd.push_back(s); g_cv.notify_all(); }, origin); } catch (const std::exception &e) { fprintf(stderr, "%s\n", e.what()); return 1; }
   Web &web = *webp;
   if (first) g_cmd.push_back("watch " + std::to_string(first));
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sudo bash start.sh [-- extra swrx arguments]
+# sudo bash start.sh [-- extra swrx arguments]      (station.sh: the same without the page, for a page of somebody else)
 # The receiver and its full-screen page on the Switch's own display. Quit in the page (or Ctrl+C) puts wifi and sleep back.
 # The patched wifi firmware is loaded if it is not running; it is gone after a reboot. /lib/firmware is never changed.
 set -u; export LC_ALL=C PATH="$PATH:/usr/sbin:/sbin"
@@ -43,5 +43,6 @@ ip link set "$IF" up || { say "No wifi interface $IF"; exit 1; }
 systemd-inhibit --what=sleep:idle:handle-lid-switch --who=swrx --why="FPV picture on screen" env DISPLAY=:0 XAUTHORITY="$H/.Xauthority" "$HERE/swrx" "$IF" --ui "$HERE/ui" --port "$PORT" "$@" 8>&- & RX=$!
 for i in $(seq 50); do (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null && break; kill -0 $RX 2>/dev/null || { say "The receiver stopped"; exit 1; }; sleep .1; done
 asuser xset s off -dpms 2>/dev/null
+if [ -n "${NOPAGE:-}" ]; then wait $RX; exit 0; fi
 asuser chromium-browser --app="http://127.0.0.1:$PORT/?own" --kiosk --start-fullscreen --user-data-dir="$H/.cache/swrx-page" --disable-gpu --no-first-run --no-default-browser-check --password-store=basic --disable-pinch --overscroll-history-navigation=0 --autoplay-policy=no-user-gesture-required ${PAGE_ARGS:-} >/run/swrx-page.log 2>&1 8>&- & UI=$!
 wait -n $RX $UI; exit 0

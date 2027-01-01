@@ -238,6 +238,10 @@ Files saved this way show whatever your camera saw. Keep them out of the reposit
 
 `swrx/ui/` is a normal web page in a full-screen Chromium. It gets the status and, if needed, pictures over a WebSocket on port 47800 of the Switch itself, and sends short text commands: `watch 5880`, `stop`, `scan`, `set colour 0`, `view X Y W H`, `quit`.
 
+`view` takes up to eight more rectangles, `view X Y W H  x y w h  x y w h ...`, counted from the picture's corner. They are cut out of our window, so that the page can have something on top of the picture. What shows there is the page itself, without transparency. Try it on a PC with `tests/holes.cpp`.
+
+**Somebody else's page.** `station.sh` starts the receiver without our page, for the [ground station](https://github.com/r-u-t-r-A/ardupilot-web-gcs) page at `http://127.0.0.1:47900`. `swrx --origin` names that one page as allowed; any other site is still turned away.
+
 You don't need a Switch to work on it:
 
 ```bash
