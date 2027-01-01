@@ -5,7 +5,7 @@
 #include <cstring>
 #include <string>
 static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
-void View::place(int x, int y, int w, int h) { std::lock_guard<std::mutex> l(_m); const int r[4] = {x, y, w, h}; _seen = now(); if (memcmp(r, _r, sizeof r)) { memcpy(_r, r, sizeof r); _moved = true; if (w <= 0) _on = false; _cv.notify_all(); } }
+void View::place(int x, int y, int w, int h, std::vector<Box> holes) { std::lock_guard<std::mutex> l(_m); const int r[4] = {x, y, w, h}; _seen = now(); if (memcmp(r, _r, sizeof r) || holes != _holes) { memcpy(_r, r, sizeof r); _holes = std::move(holes); _moved = true; if (w <= 0) _on = false; _cv.notify_all(); } }
 std::shared_ptr<std::vector<uint32_t>> View::buffer() { std::lock_guard<std::mutex> l(_m); auto p = std::move(_spare); _spare.reset(); return p ? p : std::make_shared<std::vector<uint32_t>>(); }
 void View::show(std::shared_ptr<std::vector<uint32_t>> px, int w, int h) { std::lock_guard<std::mutex> l(_m); if (_px) _spare = std::move(_px); _px = std::move(px); _w = w; _h = h; _t = now(); _cv.notify_all(); }
 View::~View() { { std::lock_guard<std::mutex> l(_m); _stop = true; _cv.notify_all(); } if (_th.joinable()) _th.join(); }
@@ -52,7 +52,19 @@ struct View::X {
     if (!depth) return 0; Window r, p, *k = nullptr, f = 0; unsigned n = 0; if (!XQueryTree(d, w, &r, &p, &k, &n)) return 0; for (unsigned i = n; i-- && !f;) f = find(k[i], depth - 1); if (k) XFree(k); return f;
   }
   void away() { if (surf) { eglMakeCurrent(ed, nullptr, nullptr, nullptr); eglDestroySurface(ed, surf); surf = nullptr; } if (win) { XDestroyWindow(d, win); win = 0; } if (d) XSync(d, False); }
-  bool put(const int *r) {
+  // The window's shape: all of it less the holes. Only when it changed, the server works out every picture's clipping from it.
+  std::vector<Box> cut; int cw = 0, ch = 0;
+  void shape(const int *r, const std::vector<Box> &holes, bool fresh) {
+    if (!fresh && holes == cut && r[2] == cw && r[3] == ch) return;
+    if (holes.empty()) { if (!fresh) XShapeCombineMask(d, win, ShapeBounding, 0, 0, None, ShapeSet); }
+    else {
+      XRectangle all{0, 0, static_cast<unsigned short>(r[2]), static_cast<unsigned short>(r[3])}; XShapeCombineRectangles(d, win, ShapeBounding, 0, 0, &all, 1, ShapeSet, Unsorted);
+      std::vector<XRectangle> q; for (const Box &b : holes) q.push_back({short(b.x), short(b.y), static_cast<unsigned short>(b.w), static_cast<unsigned short>(b.h)});
+      XShapeCombineRectangles(d, win, ShapeBounding, 0, 0, q.data(), int(q.size()), ShapeSubtract, Unsorted);
+    }
+    cut = holes; cw = r[2]; ch = r[3];
+  }
+  bool put(const int *r, const std::vector<Box> &holes) {
     if (!open()) return false;
     if (!win) {
       page = find(DefaultRootWindow(d), 4); if (!page) return no("the page's window was not found");
@@ -61,10 +73,10 @@ struct View::X {
       const Window in = over ? over : page; ox = oy = 0; if (over) { Window ch; XTranslateCoordinates(d, page, DefaultRootWindow(d), 0, 0, &ox, &oy, &ch); }
       XSetWindowAttributes s{}; s.override_redirect = True; s.colormap = XCreateColormap(d, in, vi.visual, AllocNone); s.background_pixel = 0; s.border_pixel = 0; x_errors = 0;
       win = XCreateWindow(d, in, ox + r[0], oy + r[1], unsigned(r[2]), unsigned(r[3]), 0, vi.depth, InputOutput, vi.visual, CWOverrideRedirect | CWColormap | CWBackPixel | CWBorderPixel, &s);
-      XShapeCombineRectangles(d, win, ShapeInput, 0, 0, nullptr, 0, ShapeSet, Unsorted); XMapRaised(d, win); XSync(d, False); if (x_errors) { win = 0; return no("no window"); }
+      XShapeCombineRectangles(d, win, ShapeInput, 0, 0, nullptr, 0, ShapeSet, Unsorted); shape(r, holes, true); XMapRaised(d, win); XSync(d, False); if (x_errors) { win = 0; return no("no window"); }
       surf = eglCreateWindowSurface(ed, cfg, win, nullptr); if (!surf || !eglMakeCurrent(ed, surf, surf, ctx)) { no("no surface"); away(); return false; }
       static const int sync = getenv("SWRX_VSYNC") ? atoi(getenv("SWRX_VSYNC")) : 0; eglSwapInterval(ed, sync); if (!tex) program();
-    } else XMoveResizeWindow(d, win, ox + r[0], oy + r[1], unsigned(r[2]), unsigned(r[3])), XRaiseWindow(d, win), XSync(d, False);
+    } else XMoveResizeWindow(d, win, ox + r[0], oy + r[1], unsigned(r[2]), unsigned(r[3])), shape(r, holes, false), XRaiseWindow(d, win), XSync(d, False);
     glViewport(0, 0, r[2], r[3]); return true;
   }
   void program() {
@@ -86,7 +98,7 @@ void View::run() {
     _cv.wait_for(l, std::chrono::milliseconds(200), [&] { return _stop || _px || _moved; });
     const bool want = _r[2] > 0 && now() - _seen < 3;
     if (!want) { _px.reset(); _moved = false; _on = false; if (x.win) { l.unlock(); x.away(); l.lock(); } continue; }
-    if ((_moved || !x.win) && now() > again) { int r[4]; memcpy(r, _r, sizeof r); _moved = false; l.unlock(); const bool ok = x.put(r); l.lock(); if (!ok) again = now() + 2; _on = ok; }
+    if ((_moved || !x.win) && now() > again) { int r[4]; memcpy(r, _r, sizeof r); const auto holes = _holes; _moved = false; l.unlock(); const bool ok = x.put(r, holes); l.lock(); if (!ok) again = now() + 2; _on = ok; }
     if (!_px || !x.win) { _px.reset(); continue; }
     auto p = std::move(_px); _px.reset(); const int w = _w, h = _h; const double t = _t; l.unlock();
     bool white = false; if (flash) { const double n = now(); static double at = 0; if (n - at > 1) at = n; white = n - at < .1; if (white && at != flash_at) flash_at = at; }

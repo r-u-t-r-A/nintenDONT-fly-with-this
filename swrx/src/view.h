@@ -11,7 +11,11 @@
 class View {
  public:
   View(); ~View();
-  void place(int x, int y, int w, int h);          // in the page's window; w = 0: away. Again at least every 3 s, else it goes by itself
+  struct Box { int x, y, w, h; bool operator==(const Box &) const = default; };
+  static constexpr size_t kHoles = 8;
+  // In the page's window; w = 0: away. Again at least every 3 s, else it goes by itself.
+  // holes: where the page shows through, because it has something on top of the picture. Counted from the picture's corner.
+  void place(int x, int y, int w, int h, std::vector<Box> holes = {});
   bool on() const { return _on; }                  // pictures are wanted here
   std::shared_ptr<std::vector<uint32_t>> buffer(); // to fill and give to show()
   void show(std::shared_ptr<std::vector<uint32_t>> px, int w, int h);
@@ -20,5 +24,5 @@ class View {
  private:
   void run(); struct X;
   Mutex _m; std::condition_variable _cv; std::shared_ptr<std::vector<uint32_t>> _px, _spare; int _w = 0, _h = 0; double _t = 0, _seen = 0;
-  int _r[4] = {}; bool _moved = false, _stop = false; std::atomic<bool> _on{false}; std::thread _th;
+  int _r[4] = {}; std::vector<Box> _holes; bool _moved = false, _stop = false; std::atomic<bool> _on{false}; std::thread _th;
 };

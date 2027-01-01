@@ -44,7 +44,7 @@ std::string header(const std::string &r, const char *name) {
   size_t b = r.find(':', a) + 1, e = r.find("\r\n", b); while (b < e && r[b] == ' ') b++; return r.substr(b, e - b);
 }
 }  // namespace
-Web::Web(const std::string &dir, int port, bool lan, OnText f) : _dir(dir), _on(std::move(f)), _port(port) {
+Web::Web(const std::string &dir, int port, bool lan, OnText f, std::string origin) : _dir(dir), _origin(std::move(origin)), _on(std::move(f)), _port(port) {
   const int s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0), one = 1; setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
   sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons(uint16_t(port)); a.sin_addr.s_addr = htonl(lan ? INADDR_ANY : INADDR_LOOPBACK);
   if (bind(s, reinterpret_cast<sockaddr *>(&a), sizeof a) || listen(s, 8)) throw std::runtime_error("port " + std::to_string(port) + " is in use");
@@ -69,7 +69,7 @@ void Web::client(int fd) {
   const size_t a = r.find(' '), b = r.find(' ', a + 1); const std::string path = b == std::string::npos ? "/" : r.substr(a + 1, b - a - 1), key = header(r, "sec-websocket-key");
   if (path != "/ws" || key.empty()) { serve(fd, path); shutdown(fd, SHUT_RDWR); close(fd); return; }
   const std::string org = header(r, "origin"), host = header(r, "host");   // another site's page must not drive the receiver
-  if (!org.empty() && org != "http://" + host) { close(fd); return; }
+  if (!org.empty() && org != "http://" + host && org != _origin) { close(fd); return; }
   const std::string h = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept_key(key) + "\r\n\r\n"; all(fd, h.data(), h.size());
   auto c = std::make_shared<Conn>(); c->fd = fd; { std::lock_guard l(g_m); g_c.push_back(c); }
   std::thread w([c] {

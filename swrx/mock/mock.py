@@ -25,6 +25,7 @@ class Radio:
 
 R = Radio()
 BASE = {}
+ORIGIN = None  # --origin: one more page that may connect
 
 
 def base_picture(colour):
@@ -119,6 +120,10 @@ class Handler(SimpleHTTPRequestHandler):
 
     # ---- WebSocket
     def socket(self):
+        org = self.headers.get('Origin')
+        if org and org not in (f"http://{self.headers.get('Host')}", ORIGIN):  # as web.cpp
+            self.close_connection = True
+            return
         key = self.headers.get('Sec-WebSocket-Key', '')
         self.send_response(101)
         self.send_header('Upgrade', 'websocket')
@@ -169,6 +174,7 @@ class Handler(SimpleHTTPRequestHandler):
             mhz = float(w[1])
             if any(abs(c['mhz'] - mhz) < 1 and not c['ok'] for c in CHANNELS): ok, why = False, f'{mhz:.0f} MHz is out of reach'
             else: R.mode, R.watch = 'watch', int(mhz)
+        elif w[0] == 'view': return  # no window here: the page draws
         elif w[0] == 'scan': R.mode, R.found, R.scan_at = 'scan', [], time.time()
         elif w[0] == 'stop': R.mode, R.watch = 'idle', 0
         elif w[0] == 'set': R.set = R.set | {w[1]: w[2]}
@@ -200,7 +206,8 @@ if __name__ == '__main__':
     p = argparse.ArgumentParser()
     p.add_argument('--port', type=int, default=8088)
     p.add_argument('--state', default='live')
+    p.add_argument('--origin')
     a = p.parse_args()
-    R.state = a.state
+    R.state, ORIGIN = a.state, a.origin
     print(f'http://127.0.0.1:{a.port}/', flush=True)
     ThreadingHTTPServer(('127.0.0.1', a.port), Handler).serve_forever()
