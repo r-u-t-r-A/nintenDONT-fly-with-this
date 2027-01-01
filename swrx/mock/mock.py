@@ -26,6 +26,7 @@ class Radio:
 R = Radio()
 BASE = {}
 ORIGIN = None  # --origin: one more page that may connect
+EXITS = False  # --exits: "quit" ends the program, as it ends the receiver
 
 
 def base_picture(colour):
@@ -180,6 +181,7 @@ class Handler(SimpleHTTPRequestHandler):
         elif w[0] == 'set': R.set = R.set | {w[1]: w[2]}
         elif w[0] == 'quit':
             self.say({'ev': 'reply', 'cmd': 'quit', 'ok': True, 'text': ''})
+            if EXITS: os._exit(0)
             self.connection.shutdown(2)
             return
         else: ok, why = False, 'unknown command'
@@ -207,7 +209,8 @@ if __name__ == '__main__':
     p.add_argument('--port', type=int, default=8088)
     p.add_argument('--state', default='live')
     p.add_argument('--origin')
+    p.add_argument('--exits', action='store_true')
     a = p.parse_args()
-    R.state, ORIGIN = a.state, a.origin
+    R.state, ORIGIN, EXITS = a.state, a.origin, a.exits
     print(f'http://127.0.0.1:{a.port}/', flush=True)
     ThreadingHTTPServer(('127.0.0.1', a.port), Handler).serve_forever()
