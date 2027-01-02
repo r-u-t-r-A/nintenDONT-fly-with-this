@@ -716,15 +716,32 @@ static __attribute__((noinline)) int fpv_commands(u32 wlc, int cmd, u8 *arg, u32
 #define TAG 0xF9000000u
 static u32 frm(struct phy *p) { return D16(p, 0x420) | (u32)D16(p, 0x424) << 16; }
 
+static __attribute__((noinline)) void begin(struct phy *p, u32 half)        /* start making a frame of 2 * half bytes */
+{
+    D16(p, 0x40E) = 0x838;                          /* source and length are used up by each copy */
+    D16(p, 0x410) = half;
+    D16(p, 0x408) = 2;
+    D16(p, 0x408) = 3;
+}
+static __attribute__((noinline)) void copied(struct phy *p)     /* wait until it is made */
+{
+    u32 k;
+    for (k = 0; k < 60 && D16(p, 0x410); k++)
+        ;
+}
+static __attribute__((noinline)) void make(struct phy *p, u32 half)
+{
+    begin(p, half);
+    copied(p);
+    D16(p, 0x408) = 0;
+}
+
 /* One dummy frame of `len` bytes; 1: it waits in the queue, 0: it went out through the DMA (or nothing happened). */
 static u32 dummy(struct phy *p, u32 len)
 {
     u32 w = D16(p, 0x424), t;
     D16(p, 0x40C) = len;
-    D16(p, 0x40E) = 0x838;                          /* source and length are used up by each copy */
-    D16(p, 0x410) = len / 2;
-    D16(p, 0x408) = 2;
-    D16(p, 0x408) = 3;
+    begin(p, len / 2);
     t = TSF(p);
     while (D16(p, 0x424) == w && TSF(p) - t < 10)
         ;
@@ -756,7 +773,11 @@ struct srep {
     };
 };
 /* Work area behind the code; the patch must end before it (checked by the linker script's length). */
-struct work { u32 lo[256], scr[112], mark[4]; struct sreq q; struct srep a; u32 ptr0, t0, held; };
+struct work { u32 lo[256], scr[112], mark[4]; struct sreq q; struct srep a; u32 ptr0, t0, held;
+    v32 now, gone, halt; };     /* op 15 and 17, while they run: samples recorded, frames in the host's memory; the host may write halt: end early */
+/* The last 16 starts of the recorder, 3 words each: first new sample, sample where it had stopped before, timer. In the middle of scr, which
+ * the DMA does not reach in op 15 and 17 (entries of 128 bytes at words 0 and 80). a.turns counts them and is written last. */
+#define START(w, n) ((v32 *)(w)->scr + 32 + 3 * ((n) & 15))
 /* Op 13: hear no packets until op 12, so that no other frame takes a buffer and the places are certain (right after loading they are
  * handed out in rising order, for good). The firmware counts its "deaf" calls, so captures nest in it. Not by a suspended MAC: the
  * firmware's watchdog then starts the radio again, off our frequency. RAM survives a reload of the driver, hence the count. */
@@ -765,9 +786,22 @@ struct work { u32 lo[256], scr[112], mark[4]; struct sreq q; struct srep a; u32 
 #define is_held(p, w) ((w)->held == HELD && deaf_count(p))
 #define WORK ((struct work *)0x2110A0)
 _Static_assert(0x2110A0 + sizeof(struct work) <= 0x211800, "work area");
-#define LAP(n) (w->a.t[n] = TSF(p) - w->t0)
+/* The host reads these through PCI BAR 2 (swrx: the reply; tools/e40.py: all). */
+_Static_assert(__builtin_offsetof(struct work, a) == 1628 && __builtin_offsetof(struct work, now) == 1876 && __builtin_offsetof(struct work, scr) == 1024, "addresses the host knows");
+#define LAP(n) lap(p, n)
+static __attribute__((noinline)) void lap(struct phy *p, u32 n) { WORK->a.t[n] = TSF(p) - WORK->t0; }
 
 /*
+ * Op 17: op 15 without an end in sight, for signals without pauses (HDZero). Frame n goes to host + 128 * (n mod 32768), round and round in 4 MB,
+ * and the host reads behind it. total: up to 1 << 22 frames. In the request: g.n: after so many ms it ends by itself (1-1800; the driver gives up
+ * at 2 s, and mapping and putting back take their time too), g.step: more words a us than this after 40 us means the rate was not taken, g.shift:
+ * frames made in one go * 2, + 1: the last of them is still being made while the recorder is looked after, g.q.timeout (320-500): this many words
+ * before the end of a run it is waited for; the recorder is stopped when it comes within 8 * (that - 225) words of the frames being made, so that
+ * waiting, starting anew and waiting again at the end of a short run cannot let it overtake them (300 was not enough). The runs must lie in 0x8400-0x1BFFF. At most 5 (op 15 too): run[5] is the line timing.
+ * Ended early (halt, time, rate): ev[31] = frames after all, ev[30] = 1 halt, 2 time, 0 rate; cur: samples recorded. ev[0-27] are too narrow for
+ * op 17 (places wrap at 524,288, times at 32,768 us): use START. A stop noted after a stall can be 3 too high, even past the next start.
+ * Nothing recorded (turns 0): capst says why capture() refused; 128 frames were passed through. Not so if the frames lay elsewhere (word, not hint).
+ *
  * Op 15: a long stream (notes/11). total frames of 120 bytes, the last one short; the ring is borrowed and rests, 127 frames wait.
  * 0x40C is the frame's length while it is made, and how much of its end the DMA puts in front, into the receive offset (0x220 bits 1-7, 40
  * as the firmware has it). With frames that fit there both can stay as they are, so frames are made while others are sent: 1.16 us each,
@@ -777,6 +811,7 @@ _Static_assert(0x2110A0 + sizeof(struct work) <= 0x211800, "work area");
 #define LONG 120
 #define LW (LONG / 4)
 #define LEAD 3000
+#define BUF_FRAMES 32768u
 struct rec { u32 on, stall, done, seg, vb, pb, ps, v, vend, stop; };
 /* run[5]: line timing, if its count is not 0. start: a moment (timer, us) where a line may be cut, count: 1/1024 us of it << 17 | the line's
  * length in 1/1024 us; g.when: 1/1024 us a word << 16; g.rstart: words a us * 1024. */
@@ -785,6 +820,7 @@ struct rec { u32 on, stall, done, seg, vb, pb, ps, v, vend, stop; };
 static __attribute__((noinline)) void rec_start(struct phy *p, struct work *w, struct rec *r, u16 h)
 {
     u32 stop = RUN_END(r), end = r->vb + stop - r->pb, k, P = w->q.run[5].count & 0x1FFFF;
+    v32 *n;
     if (end > r->vend)
         stop -= end - r->vend;
     else if (P) {                                   /* stop where no picture is lost: the last such place in this run */
@@ -797,8 +833,15 @@ static __attribute__((noinline)) void rec_start(struct phy *p, struct work *w, s
     set_start(p, r->pb);
     set_stop(p, stop);
     D16(p, 0x492) = h | 0x30;
+    k = 0;
+    if (w->a.turns < 14 || w->q.g.n)                /* op 15 never asked for more */
+        k = TSF(p);
+    n = START(w, w->a.turns);
+    n[0] = r->vb;
+    n[2] = k;
     if (w->a.turns < 14)
-        w->a.ev[w->a.turns] = r->vb >> 2 << 15 | ((TSF(p) - w->t0) & 0x7FFF);
+        w->a.ev[w->a.turns] = r->vb >> 2 << 15 | ((k - w->t0) & 0x7FFF);
+    __asm__ volatile("dsb" ::: "memory");
     w->a.turns++;
     for (k = 0; k < 40 && get_cur(p) - r->pb > 1000; k++)       /* until it shows the new place */
         ;
@@ -819,6 +862,7 @@ static __attribute__((noinline)) u32 place(struct phy *p, struct rec *r)
 /* The recorder stopped: where, for the host. */
 static void ended(struct work *w, struct rec *r)
 {
+    START(w, w->a.turns)[1] = w->now = r->v;
     if (w->a.turns - 1 < 14)
         w->a.ev[13 + w->a.turns] = r->v;
 }
@@ -829,7 +873,7 @@ static __attribute__((noinline)) void care(struct phy *p, struct work *w, struct
         return;
     if (r->on) {
         r->v = place(p, r);
-        for (lead = 0; lead < 40 && r->v < r->vend && r->vb + r->stop - r->pb - r->v - 1 < 250; lead++)
+        for (lead = 0; lead < 40 && r->v < r->vend && r->vb + r->stop - r->pb - r->v - 1 < w->q.g.q.timeout; lead++)
             r->v = place(p, r);                     /* the stop is near: wait for it, every us counts then */
     }
     lead = LW * ((int)made - 2) - (int)r->v;
@@ -843,19 +887,24 @@ static __attribute__((noinline)) void care(struct phy *p, struct work *w, struct
         D16(p, 0x492) = h;
         if (r->on)
             ended(w, r);
-        r->v = r->vb += r->ps - r->pb;
+        r->vb += r->ps - r->pb;
         for (;;) {
             r->seg = r->seg + 1 < w->q.more ? r->seg + 1 : 0;
             r->pb = w->q.run[r->seg].start;
             r->ps = r->pb + w->q.run[r->seg].count;
             if (!w->q.run[5].count || w->q.run[r->seg].count >= 1500 || w->q.more < 2)
                 break;
-            r->v = r->vb += r->ps - r->pb;          /* too short to be worth another break */
+            r->vb += r->ps - r->pb;                 /* too short to be worth another break */
         }
         r->on = 0;
-        if (!r->stall)
-            rec_start(p, w, r, h);
-    } else if (r->on && lead < 200 && made < w->q.total - 1) {
+        if (r->vb >= r->vend)                       /* nothing left to record: v stays where it stopped, the next start would lie behind its stop */
+            r->done = 1;
+        else {
+            r->v = r->vb;
+            if (!r->stall)
+                rec_start(p, w, r, h);
+        }
+    } else if (r->on && lead < 8 * (w->q.g.q.timeout - 225) && made < w->q.total - 1) {
         D16(p, 0x492) = h;
         r->v = (place(p, r) + 3) & ~3u;
         ended(w, r);
@@ -875,7 +924,7 @@ static __attribute__((noinline)) int shorts(struct phy *p, u32 e, u32 lo, u32 ph
     u32 k, t = TSF(p);
     for (k = 0; k < n; k++) {
         v32 *f = d + 4 * ((e + 2 * (rel + k)) & 255);
-        f[2] = WORK->q.host + 128 * (rel + k);
+        f[2] = WORK->q.host + 128 * ((rel + k) % BUF_FRAMES);
         f[3] = 0x80000000;
     }
     __asm__ volatile("dsb" ::: "memory");
@@ -892,6 +941,7 @@ static __attribute__((noinline)) u32 long_run(struct phy *p, u32 e, u32 lo, u32 
     struct rec r;
     v32 *d = (v32 *)D32(p, 0x228);
     u32 made = 127, rel = 2, gone = 2, total = w->q.total, last = total - 1, n, k, t, c, tries = 0, ctl = D32(p, 0x220);
+    u32 now, full, end = w->q.g.n * 1000u, over = w->q.g.shift & 1;
 
     clear(&r, sizeof(r));
     r.vend = LW * (total - 3) - 8;
@@ -909,34 +959,43 @@ static __attribute__((noinline)) u32 long_run(struct phy *p, u32 e, u32 lo, u32 
     t = TSF(p);
     rec_start(p, w, &r, h);
     c = TSF(p);
-    while (TSF(p) - t < 24000) {
+    while ((now = TSF(p) - t) < (end ? end + 5000 : 24000)) {
         care(p, w, &r, made, h);
+        if (!r.stall)                               /* while it rests v may already be the next start: not recorded yet */
+            w->now = r.v;
+        k = w->halt ? 1 : now > end - 1 ? 2 : 0;    /* op 15: end is 0, never */
         /* In some 1 % of the recordings the chip does not take the sample rate, and setting it again does not help: seen after 40 us,
          * given up at once. The host asks anew. */
         if (!tries && r.on && TSF(p) - c >= 40) {
             tries = 1;
-            if (r.v - r.vb > 24 * (TSF(p) - c)) {
-                D16(p, 0x492) = h;
-                r.on = 0;
-                r.done = 1;
-                total = w->q.total = (made + 128) & ~127u;
-                last = total - 1;
-                w->a.ev[31] = total;
-            }
+            if (r.v - r.vb > w->q.g.step * (TSF(p) - c))
+                k = 4;
         }
-        for (n = 0; n < 8 && made < last && made - gone < 126; n++, made++) {
+        if (k && !r.done) {
+            D16(p, 0x492) = h;
+            r.on = 0;
+            r.done = 1;
+            total = w->q.total = (made + 128) & ~127u;
+            last = total - 1;
+            w->a.ev[30] = k & 3;
+            w->a.ev[31] = total;
+        }
+        for (n = w->q.g.shift >> 1; n && made < last && made - gone < 126; n--, made++) {
+            if (over)
+                copied(p);
             D16(p, 0x410) = LONG / 2;
             if (made == 127) {
                 D16(p, 0x408) = 2;
                 D16(p, 0x408) = 3;
             }
-            for (k = 0; k < 60 && D16(p, 0x410); k++)
-                ;
+            if (!over)
+                copied(p);
         }
-        gone = made - (frm(p) & 0xFF);
-        for (k = rel; rel < made && rel < gone + 120 && (r.done || LW * (rel - 1) + 16 <= r.v); rel++) {
+        full = made - (over && D16(p, 0x410));      /* one may be half made. It can be counted below already: then gone is one too low, which is safe */
+        w->gone = gone = full - (frm(p) & 0xFF);
+        for (k = rel; rel < full && rel < gone + 120 && (r.done || LW * (rel - 1) + 16 <= r.v); rel++) {
             v32 *f = d + 4 * ((e + 2 * rel) & 255);
-            f[2] = w->q.host + 128 * rel;
+            f[2] = w->q.host + 128 * (rel % BUF_FRAMES);
             f[3] = 0x80000000;
         }
         if (k != rel) {
@@ -947,13 +1006,7 @@ static __attribute__((noinline)) u32 long_run(struct phy *p, u32 e, u32 lo, u32 
             D16(p, 0x408) = 0;
             D16(p, 0x40C) = 28;
             D32(p, 0x220) = ctl;
-            D16(p, 0x40E) = 0x838;
-            D16(p, 0x410) = 14;
-            D16(p, 0x408) = 2;
-            D16(p, 0x408) = 3;
-            for (k = 0; k < 60 && D16(p, 0x410); k++)
-                ;
-            D16(p, 0x408) = 0;
+            make(p, 14);
             made++;
             rel += shorts(p, e, lo, ph, last, 1);
             break;
@@ -962,7 +1015,7 @@ static __attribute__((noinline)) u32 long_run(struct phy *p, u32 e, u32 lo, u32 
     D16(p, 0x492) = h;
     D32(p, 0x220) = ctl;
     w->a.made = made;
-    w->a.cur = r.v;
+    w->a.cur = w->now;
     return rel;
 }
 
@@ -1034,10 +1087,7 @@ next:
         if (k) {                                    /* the copy runs while the recorder is looked after */
             if (made + 1 == total)
                 D16(p, 0x40C) = 28;
-            D16(p, 0x40E) = 0x838;
-            D16(p, 0x410) = made + 1 == total ? 14 : 120;
-            D16(p, 0x408) = 2;
-            D16(p, 0x408) = 3;
+            begin(p, made + 1 == total ? 14 : 120);
         }
         if (!done && !(k ? batch & 15 : sending && (++spin & 7))) {    /* asking takes long */
             cur = get_cur(p);
@@ -1064,8 +1114,7 @@ next:
             }
         }
         if (k) {
-            for (j = 0; j < 60 && D16(p, 0x410); j++)
-                ;
+            copied(p);
             D16(p, 0x408) = 0;
             made++;
             batch++;
@@ -1109,13 +1158,7 @@ next:
         shm_wr(p, 0x1070, 0xA5C0 | m);
         shm_wr(p, 0x1072, 0x5A00 | (w->q.round & 0xFF));
         for (made = 0; made < 127; made++) {
-            D16(p, 0x40E) = 0x838;
-            D16(p, 0x410) = 120;
-            D16(p, 0x408) = 2;
-            D16(p, 0x408) = 3;
-            for (k = 0; k < 60 && D16(p, 0x410); k++)
-                ;
-            D16(p, 0x408) = 0;
+            make(p, 120);
             if (!made)
                 shm_wr(p, 0x1070, 0);
         }
@@ -1205,13 +1248,7 @@ static __attribute__((noinline)) void piece(u32 wlc, struct phy *p)
             shm_wr(p, 0x1072, 0x5A00 | (w->q.round & 0xFF));
         } else if (i == 6)                          /* no number: these words are recorded over */
             shm_wr(p, 0x1070, 0);
-        D16(p, 0x40E) = 0x838;
-        D16(p, 0x410) = x / 2;
-        D16(p, 0x408) = 2;
-        D16(p, 0x408) = 3;
-        for (k = 0; k < 60 && D16(p, 0x410); k++)
-            ;
-        D16(p, 0x408) = 0;
+        make(p, x / 2);
     }
     D16(p, 0x40C) = 28;
     D16(p, 0x408) = fc;
@@ -1254,13 +1291,8 @@ static __attribute__((noinline)) void piece(u32 wlc, struct phy *p)
     clear(&c, sizeof(c));
     q->start = a->word;
     v = a->word + 60 * (w->q.total - 3) - 8;        /* the last frame is short; one word is written behind the end */
-    if (w->q.op == 15)                              /* the first run, and only where it was expected */
+    if (w->q.op == 15)                              /* the first run, and only where it was expected; else not recorded at all */
         v = a->word == w->q.hint ? w->q.run[0].start + w->q.run[0].count : 0;
-    if (w->q.op == 15 && (w->q.floor < 0x8400 || v <= a->word + 2000)) {
-        w->q.op = 11;                               /* not there: only pass 128 frames through */
-        w->q.total = 128;
-        w->q.more = v = 0;
-    }
     if (v > 0x1BFF0)
         v = 0x1BFF0;
     q->count = v - q->start;
@@ -1280,8 +1312,14 @@ static __attribute__((noinline)) void piece(u32 wlc, struct phy *p)
         a->capst = c.status;
         a->mhz = c.mhz;
     }
-    if (a->stage == 2)                              /* not recorded: the frames must leave all the same */
+    if (a->stage == 2) {                            /* not recorded (not there, or capture() refused): the frames must leave all the same */
+        if (w->q.op == 15) {                        /* 128 of them; for all it asked for there is no time, and the ring would be lost */
+            w->q.op = 11;
+            w->q.total = 128;
+            w->q.more = 0;
+        }
         stream(p, 0);
+    }
     LAP(7);
     mac_enable(p);
     return;
@@ -1299,15 +1337,29 @@ static __attribute__((noinline)) int dma_cmd(u32 wlc, u8 *arg, u32 len)
 {
     struct phy ph;
     struct work *w = WORK;
-    u32 i;
+    u32 i, k;
 
     if (len < sizeof(struct srep) || len < sizeof(struct sreq))
         return BCME_BUFTOOSHORT;
     copy((u8 *)&w->q, arg, sizeof(w->q));
     clear(&w->a, sizeof(w->a));
+    w->now = w->gone = w->halt = 0;
     w->a.key = FPV_KEY;
     w->a.status = ST_BAD_ARG;
-    if (w->q.key == FPV_KEY && (w->q.op == 11 ? w->q.total <= 512 : w->q.op == 15 && w->q.total <= 12288 && w->q.more - 1 < 6) && w->q.total >= 128 && !(w->q.total & 127) && !(w->q.host & 0xFFF) &&
+    i = 12288;
+    if (w->q.op == 17 && w->q.g.n - 1u < 1800 && w->q.g.shift - 2u < 62 && w->q.g.q.timeout - 320u <= 180) {
+        w->q.op = 15;
+        i = 1 << 22;
+        for (k = 0; k < 5 && k < w->q.more; k++)    /* the recorder writes wherever it is told */
+            if (w->q.run[k].start - 0x8400 > 0x13C00 || w->q.run[k].count > 0x1C000 - w->q.run[k].start)
+                i = 0;
+    } else {                                        /* what op 15 always did */
+        w->q.g.n = 0;
+        w->q.g.step = 24;
+        w->q.g.shift = 8 << 1;
+        w->q.g.q.timeout = 250;                     /* and 200 words */
+    }
+    if (w->q.key == FPV_KEY && (w->q.op == 11 ? w->q.total <= 512 : w->q.op == 15 && w->q.total <= i && w->q.more - 1 < 5) && w->q.total >= 128 && !(w->q.total & 127) && !(w->q.host & 0xFFF) &&
         (w->a.status = phy_open(wlc, &ph)) == ST_OK) {
         if (ram_word(ph.hw, 0x144))
             w->a.status = ST_MAC_ERR;

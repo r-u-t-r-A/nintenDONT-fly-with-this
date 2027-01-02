@@ -1,5 +1,6 @@
 // swrx: analog FPV on a Nintendo Switch's own wifi chip. Short captures (chip.h) are placed in one always-complete video frame
 // (stitch.h), which fpvDROID's decoder (GPL-2.0, native/dsp) turns into a picture for the page (web.h, ui/).
+// HDZero ("set system hdzero") is received without a break and decoded by hdzero/ (hd.h); both share the page, the window and the chip.
 //   swrx IFACE [--ui DIR] [--port 47800] [--lan] [--origin http://HOST:PORT] [--watch MHZ] [--replay PREFIX]
 #include "inherit.h"
 #include <algorithm>
@@ -21,6 +22,7 @@
 #include "web.h"
 #include "worker.h"
 #include "view.h"
+#include "hd.h"
 namespace {
 constexpr int kPiece = 10000; constexpr double kNoise = 34.0 * 34.0;     // per sample, initial gain, no signal (measured)
 std::atomic<int> g_cut{0};                                                            // gain steps taken off (about 3 dB each)
@@ -36,14 +38,15 @@ double g_off = -3;                                                       // MHz 
 int centre_for(double mhz) { return std::clamp(int(std::lround(mhz + g_off)), kLow, kHigh); }
 bool can(double mhz) { return mhz >= kLow && mhz <= kHigh; }
 std::string near_name(double mhz) { std::string n; double d = 6; for (auto &c : kCh) if (std::abs(c.mhz - mhz) < d) d = std::abs(c.mhz - mhz), n = c.name; return n; }
-struct Found { double mhz; float snr; bool pal; };
+struct Found { double mhz; float snr; bool pal; bool hd = false; };
+const std::vector<double> kHdCh = {5658, 5695, 5732, 5769, 5806, 5843, 5880, 5917, 5705, 5740, 5760, 5800};      // HDZero's channels: R1-R8, E1, F1, F2, F4
 std::string esc(const std::string &s) { std::string o; for (char c : s) { if (c == '"' || c == '\\') o += '\\'; if (uint8_t(c) >= 32) o += c; } return o; }
 std::string num(double v, int d = 1) { if (!std::isfinite(v)) return "null"; char b[40]; snprintf(b, sizeof b, "%.*f", d, v); return b; }
 
 Mutex g_m; std::condition_variable g_cv; std::deque<std::string> g_cmd; std::atomic<bool> g_quit{false};
-struct State { std::string mode = "starting", text; double watch = 0; int tuned = 0, core = 0; double snr = NAN; double pieces_s = 0, fps = 0; int step = 0, steps = 0; std::vector<Found> found; std::vector<float> spec;
-  std::map<std::string, std::string> set{{"antenna", "auto"}, {"colour", "1"}, {"comb", "0"}, {"smooth", "1"}, {"std", "auto"}, {"fast", "1"}}; } g_s;
-Stitcher g_st; Direct g_di; std::atomic<double> g_shift{0}, g_copy_ms{0}; std::atomic<int> g_gen{0}; std::atomic<bool> g_dense{false}, g_lock{false}, g_colour{false};
+struct State { std::string mode = "starting", text; double watch = 0; int tuned = 0, core = 0; double snr = NAN; double pieces_s = 0, fps = 0; int step = 0, steps = 0; std::vector<Found> found; std::vector<float> spec; double span = 20, pct = NAN;
+  std::map<std::string, std::string> set{{"antenna", "auto"}, {"colour", "1"}, {"comb", "0"}, {"smooth", "1"}, {"std", "auto"}, {"fast", "1"}, {"system", "analog"}}; } g_s;
+Stitcher g_st; Direct g_di; std::atomic<double> g_shift{0}, g_copy_ms{0}; std::atomic<int> g_gen{0}; std::atomic<bool> g_dense{false}, g_lock{false}, g_colour{false}, g_hd{false};      // g_hd: HDZero has the chip
 void on_signal(int) { g_quit = true; }
 
 double power(const Piece &p) { double a = 0; for (size_t i = 0; i < p.x.size(); i += 2) a += std::norm(p.x[i]); return a / (p.x.size() / 2.0); }
@@ -82,6 +85,7 @@ int main(int argc, char **argv) {
   std::thread dec([&] {
     std::unique_ptr<kp::FrontEnd> fe; int gen = -1; size_t at = 0; std::vector<cf> b(4096); std::vector<uint8_t> last; int w = 0, h = 0, warm = 0; double t_fps = now_s(); int n_fps = 0;
     while (!g_quit) {
+      if (g_hd) { fe.reset(); n_fps = 0; t_fps = now_s(); std::this_thread::sleep_for(std::chrono::milliseconds(50)); continue; }      // its pictures come from hd.cpp
       const size_t N = g_st.locked() && (g_dense || g_st.coverage() > 0.6) ? g_st.frame_len() : 0; const double t0 = now_s();
       if (t0 - t_fps > 2) { std::lock_guard<std::mutex> l(g_m); g_s.fps = n_fps / (t0 - t_fps); n_fps = 0; t_fps = t0; }
       if (!N || !web.viewers()) { if (!N) { g_lock = false; fe.reset(); } std::this_thread::sleep_for(std::chrono::milliseconds(50)); continue; }
@@ -117,11 +121,11 @@ int main(int argc, char **argv) {
       { const double t = now_s(); const int64_t g = g_di.got.load(); double &a = at[tick % 4]; int64_t &h = had[tick % 4]; pct = a > 0 ? std::min(100., double(g - h) / (t - a) / (240 * 59.94) * 100) : NAN; a = t; h = g; tick++; }      // of the visible lines, over 2 s
       if (!web.viewers()) continue; std::ostringstream o; { std::lock_guard<std::mutex> l(g_m); const auto &s = g_s;
       o << "{\"ev\":\"status\",\"mode\":\"" << s.mode << "\",\"text\":\"" << esc(s.text) << "\",\"watch_mhz\":" << (s.watch ? num(s.watch, 0) : "null") << ",\"tuned_mhz\":" << (s.tuned ? std::to_string(s.tuned) : "null") << ",\"antenna\":" << s.core << ",\"gain_cut\":" << g_cut << ",\"snr_db\":" << num(s.snr)
-        << ",\"lock\":" << (g_lock ? "true" : "false") << ",\"std\":" << (g_st.locked() ? (g_st.pal() ? "\"PAL\"" : "\"NTSC\"") : "null") << ",\"colour\":" << (g_colour ? "true" : "false") << ",\"pieces_s\":" << num(s.pieces_s) << ",\"refresh_s\":" << (g_st.locked() ? num(g_dense && !g_st.pal() ? g_di.refresh_s(g_di.newest) : g_st.refresh_s(), 2) : "null") << ",\"lines_pct\":" << (s.mode == "watch" && g_dense && g_st.locked() && !g_st.pal() ? num(pct) : "null") << ",\"coverage\":" << num(g_dense && !g_st.pal() ? g_di.coverage(g_di.newest) : g_st.coverage(), 3) << ",\"fps\":" << num(s.fps) << ",\"set\":{";
+        << ",\"lock\":" << (g_lock ? "true" : "false") << ",\"std\":" << (g_hd ? (g_lock ? "\"HDZero\"" : "null") : g_st.locked() ? (g_st.pal() ? "\"PAL\"" : "\"NTSC\"") : "null") << ",\"colour\":" << (g_colour ? "true" : "false") << ",\"pieces_s\":" << num(s.pieces_s) << ",\"refresh_s\":" << (g_hd ? (g_lock ? "0.02" : "null") : g_st.locked() ? num(g_dense && !g_st.pal() ? g_di.refresh_s(g_di.newest) : g_st.refresh_s(), 2) : "null") << ",\"lines_pct\":" << (g_hd ? num(s.mode == "watch" && g_lock ? s.pct : NAN) : s.mode == "watch" && g_dense && g_st.locked() && !g_st.pal() ? num(pct) : "null") << ",\"coverage\":" << num(g_hd ? double(g_lock) : g_dense && !g_st.pal() ? g_di.coverage(g_di.newest) : g_st.coverage(), 3) << ",\"fps\":" << num(s.fps) << ",\"set\":{";
       bool c = false; for (auto &[k, v] : s.set) { o << (c ? "," : "") << "\"" << k << "\":\"" << v << "\""; c = true; } o << "},\"scan\":{\"step\":" << s.step << ",\"steps\":" << s.steps << "},\"found\":["; c = false;
-      for (auto &f : s.found) { o << (c ? "," : "") << "{\"mhz\":" << num(f.mhz, 0) << ",\"name\":\"" << near_name(f.mhz) << "\",\"snr\":" << num(f.snr) << ",\"std\":\"" << (f.pal ? "PAL" : "NTSC") << "\"}"; c = true; } o << "],\"channels\":["; c = false;
+      for (auto &f : s.found) { o << (c ? "," : "") << "{\"mhz\":" << num(f.mhz, 0) << ",\"name\":\"" << near_name(f.mhz) << "\",\"snr\":" << num(f.snr) << ",\"std\":\"" << (f.hd ? "HDZero" : f.pal ? "PAL" : "NTSC") << "\"}"; c = true; } o << "],\"channels\":["; c = false;
       for (auto &k : kCh) { const double off = k.mhz - centre_for(k.mhz); o << (c ? "," : "") << "{\"name\":\"" << k.name << "\",\"mhz\":" << num(k.mhz, 0) << ",\"offset\":" << num(off, 0) << ",\"ok\":" << (can(k.mhz) ? "true" : "false") << "}"; c = true; } o << "],\"spectrum\":";
-      if (s.spec.empty()) o << "null"; else { o << "{\"center_mhz\":" << s.tuned << ",\"span_mhz\":20,\"db\":["; c = false; for (float v : s.spec) { o << (c ? "," : "") << num(v); c = true; } o << "]}"; } o << "}"; } web.text(o.str()); } });
+      if (s.spec.empty()) o << "null"; else { o << "{\"center_mhz\":" << s.tuned << ",\"span_mhz\":" << num(s.span) << ",\"db\":["; c = false; for (float v : s.spec) { o << (c ? "," : "") << num(v); c = true; } o << "]}"; } o << "}"; } web.text(o.str()); } });
 
   // ---- radio ----
   g_st.set_fast(true); StitchWorker work(g_st);
@@ -146,23 +150,42 @@ int main(int argc, char **argv) {
     std::this_thread::sleep_for(std::chrono::milliseconds(12)); };
   { sched_param sp{}; sp.sched_priority = 5; if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp)) fprintf(stderr, "no real-time priority: recordings may start late\n"); }     // sleeps most of the time; late means lost lines
   Piece p;
+  std::unique_ptr<Hd> hd; bool dead = false; double t_spec = 0;
+  const auto open_chip = [&] { hd.reset(); g_hd = false; chip = std::make_unique<Chip>(ifn); try { chip->prepare(); chip->on_piece([&pool, c = chip.get()](const Raw &r) { pool.push(c, r, g_shift); }); g_dense = chip->can_stream(); } catch (...) { chip.reset(); throw; } };
+  const auto want_hd = [&] { std::lock_guard<std::mutex> l(g_m); return replay.empty() && g_s.set["system"] == "hdzero"; };
+  const auto open_hd = [&] { if (hd) return; work.drain(); pool.drain(); g_st.reset(); chip.reset(); g_hd = true; g_lock = false; g_colour = true;      // from here on the chip is hd's alone
+    hd = std::make_unique<Hd>(ifn, [&web](Hd::Px &b) {
+      const bool own = g_view->on(); constexpr size_t n = size_t(Hd::W) * Hd::H; static double page = 0;
+      const Hd::Px px = b; if (own) { g_view->show(px, Hd::W, Hd::H); b.reset(); }      // (the window only reads it, and gives it back by buffer(), which this same thread asks for)
+      if (const double t = now_s(); web.viewers() && t - page > (own ? 1 : .1)) { page = t; auto q = std::make_shared<Picture>(); q->w = Hd::W; q->h = Hd::H; q->ms = std::chrono::duration<double, std::milli>(std::chrono::system_clock::now().time_since_epoch()).count(); const auto *p = reinterpret_cast<const uint8_t *>(px->data()); q->px.assign(p, p + 4 * n); web.picture(q); } }); hd->buffer = [] { return g_view->buffer(); }; };      // 2.7 MB each: the page gets ten a second at most, the cores are busy
   while (!g_quit) {
     std::string c; { std::unique_lock<std::mutex> l(g_m); const bool run = g_s.mode == "watch"; if (g_cmd.empty() && !run) g_cv.wait_for(l, std::chrono::milliseconds(200)); if (!g_cmd.empty()) { c = g_cmd.front(); g_cmd.pop_front(); } }
     bool taken = false;
+    if (dead) { if (c == "quit") g_quit = true; else std::this_thread::sleep_for(std::chrono::milliseconds(50)); continue; }      // stuck: not one more word to the chip
     try {
-      if (!chip && replay.empty() && now_s() - t_open > 2) { t_open = now_s(); chip = std::make_unique<Chip>(ifn); try { chip->prepare(); chip->on_piece([&pool, c = chip.get()](const Raw &r) { pool.push(c, r, g_shift); }); g_dense = chip->can_stream(); } catch (...) { chip.reset(); throw; } if (g_s.mode == "starting" || g_s.mode == "error") mode("idle", ""); }
+      if (!chip && !hd && replay.empty() && now_s() - t_open > 2) { t_open = now_s(); open_chip(); if (g_s.mode == "starting" || g_s.mode == "error") mode("idle", ""); }
       else if (!replay.empty() && g_s.mode == "starting") mode("idle", "");
-      if (!chip && replay.empty()) { if (!c.empty()) { std::lock_guard<std::mutex> l(g_m); if (c == "quit") g_quit = true; else g_cmd.push_front(c); } std::this_thread::sleep_for(std::chrono::milliseconds(100)); continue; }
+      if (!chip && !hd && replay.empty()) { if (!c.empty()) { std::lock_guard<std::mutex> l(g_m); if (c == "quit") g_quit = true; else g_cmd.push_front(c); } std::this_thread::sleep_for(std::chrono::milliseconds(100)); continue; }
       taken = true;
       if (!c.empty()) {
         std::istringstream in(c); std::string op, k, v; in >> op >> k >> v; bool ok = true; std::string why;
-        if (op == "watch") { const double f = atof(k.c_str()); const int ce = centre_for(f); if (!can(f)) ok = false, why = "this chip cannot tune there"; else if (chip && !chip->tune(ce)) ok = false, why = "the tuner did not settle";
+        if (op == "watch") { const double f = atof(k.c_str()); const int ce = centre_for(f); if (!can(f)) ok = false, why = "this chip cannot tune there";
+          else if (want_hd()) { std::string a; { std::lock_guard<std::mutex> l(g_m); a = g_s.set["antenna"]; g_s.watch = f; g_s.tuned = int(std::lround(f)); g_s.mode = "watch"; g_s.text = ""; g_s.spec.clear(); g_s.snr = NAN; g_s.fps = 0; g_s.pct = NAN; } g_lock = false; open_hd(); hd->watch(int(std::lround(f)), a == "auto" ? -1 : a == "1"); }
+          else if (hd && (open_chip(), !chip)) ok = false; else if (chip && !chip->tune(ce)) ok = false, why = "the tuner did not settle";
           else { work.drain(); pool.drain(); g_st.set_dense(chip && chip->can_stream()); { std::lock_guard<std::mutex> l(lv.m); lv.avg[0] = lv.avg[1] = 0; lv.snr = NAN; lv.calm = 0; } g_st.reset(); g_st.set_short(chip && chip->rate() > 1.003); g_shift = f - ce; g_gen++; g_cut = 0; avg[0] = avg[1] = 0; std::lock_guard<std::mutex> l(g_m); g_s.watch = f; g_s.tuned = ce; g_s.mode = "watch"; g_s.text = ""; g_s.spec.clear(); } }
+        else if (op == "stop" && hd) { g_lock = false; hd->stop(); mode("idle", ""); std::lock_guard<std::mutex> l(g_m); g_s.snr = NAN; g_s.fps = 0; }
         else if (op == "stop") {  work.drain(); pool.drain(); g_st.reset(); mode("idle", ""); }
         else if (op == "quit") g_quit = true;
-        else if (op == "set") { static const std::map<std::string, std::string> allow{{"antenna", " 0 1 auto "}, {"colour", " 0 1 "}, {"comb", " 0 1 "}, {"smooth", " 0 1 "}, {"fast", " 0 1 "}, {"std", " auto ntsc pal "}}; const auto a = allow.find(k); ok = a != allow.end() && !v.empty() && a->second.find(" " + v + " ") != std::string::npos;
-          if (ok) { { std::lock_guard<std::mutex> l(g_m); g_s.set[k] = v; } if (k == "std") { work.drain(); pool.drain(); g_st.set_std(v == "ntsc" ? 1 : v == "pal" ? 2 : 0); g_gen++; } if (k == "fast") g_st.set_fast(v == "1"), g_di.fast = v == "1"; if (k == "colour") { g_st.set_colour(v == "1"); g_di.colour = v == "1"; if (!g_dense) g_gen++; } } else why = "not a setting"; }
-        else if (op == "scan" && chip) {
+        else if (op == "set") { static const std::map<std::string, std::string> allow{{"antenna", " 0 1 auto "}, {"colour", " 0 1 "}, {"comb", " 0 1 "}, {"smooth", " 0 1 "}, {"fast", " 0 1 "}, {"std", " auto ntsc pal "}, {"system", " analog hdzero "}}; const auto a = allow.find(k); ok = a != allow.end() && !v.empty() && a->second.find(" " + v + " ") != std::string::npos;
+          if (ok && k == "system") { std::lock_guard<std::mutex> l(g_m); if (g_s.set[k] != v) { g_s.set[k] = v; g_s.found.clear(); g_s.snr = NAN; g_s.fps = 0; g_lock = false; if (g_s.mode == "watch") g_cmd.push_front("watch " + std::to_string(g_s.watch)); } }      // the same channel, the other way
+          else if (ok) { { std::lock_guard<std::mutex> l(g_m); g_s.set[k] = v; } if (k == "std") { work.drain(); pool.drain(); g_st.set_std(v == "ntsc" ? 1 : v == "pal" ? 2 : 0); g_gen++; } if (k == "fast") g_st.set_fast(v == "1"), g_di.fast = v == "1"; if (k == "colour") { g_st.set_colour(v == "1"); g_di.colour = v == "1"; if (!g_dense) g_gen++; } } else why = "not a setting"; }
+        else if (op == "scan" && want_hd()) {
+          double back; { std::lock_guard<std::mutex> l(g_m); back = g_s.watch; g_s.mode = "scan"; g_s.text = ""; g_s.step = 0; g_s.steps = int(kHdCh.size()); g_s.found.clear(); g_s.spec.clear(); } g_lock = false; open_hd(); hd->stop(); std::vector<Found> f; bool cut = false;
+          for (size_t i = 0; i < kHdCh.size() && !g_quit && !cut; i++) { { std::lock_guard<std::mutex> l(g_m); for (auto &q : g_cmd) cut |= q == "stop" || q == "quit" || q.rfind("watch", 0) == 0; g_s.step = int(i) + 1; g_s.tuned = int(kHdCh[i]); } if (cut) break;
+            const auto h = hd->listen(int(kHdCh[i])); if (h.quality > .45) f.push_back({kHdCh[i], float(h.snr), false, true}); }
+          std::sort(f.begin(), f.end(), [](auto &a, auto &b) { return a.snr > b.snr; }); std::vector<Found> g; for (auto &a : f) { bool dup = false; for (auto &b : g) dup |= std::abs(a.mhz - b.mhz) < 20; if (!dup) g.push_back(a); }      // next to a strong one the same signal is heard again
+          hd->stop(); std::lock_guard<std::mutex> l(g_m); g_s.found = g; g_s.mode = "idle"; g_s.text = g.empty() && !cut ? "No HDZero found" : ""; if (!cut) { if (!g.empty()) g_cmd.push_front("watch " + std::to_string(g[0].mhz)); else if (back) g_cmd.push_front("watch " + std::to_string(back)); } }
+        else if (op == "scan" && (chip || hd)) { if (!chip) open_chip();
           double back; { std::lock_guard<std::mutex> l(g_m); back = g_s.watch; g_s.mode = "scan"; g_s.text = ""; g_s.steps = int(kCentres.size()); g_s.found.clear(); } work.drain(); pool.drain(); g_st.reset(); std::vector<Found> f;
           bool cut = false; for (size_t i = 0; i < kCentres.size() && !g_quit; i++) { { std::lock_guard<std::mutex> l(g_m); for (auto &q : g_cmd) cut |= q == "stop" || q == "quit" || q.rfind("watch", 0) == 0; } if (cut) break; { std::lock_guard<std::mutex> l(g_m); g_s.step = int(i) + 1; g_s.tuned = kCentres[i]; g_s.spec.clear(); } g_cut = 0; if (!chip->tune(kCentres[i])) continue; std::this_thread::sleep_for(std::chrono::milliseconds(20));
             int hit = 0, pal = 0; double lvl = 0, pw = 0; for (int j = 0; j < 6; j++) { for (int q = 0; q < 4; q++) { grab(j & 1, kPiece, -1, p); if (!p.bad) break; } if (p.bad) continue; if (p.clipped > .01 && g_cut < Chip::kMaxCut) g_cut++; pw = std::max(pw, power(p)); { std::lock_guard<std::mutex> l(g_m); spectrum(p, g_s.spec); } const Sync s = Stitcher::find_sync(p.x, 0, 0); if (s.ok && snr_db(pw) > 3) { hit++; pal += s.pal; lvl += s.blank; } }
@@ -173,6 +196,12 @@ int main(int argc, char **argv) {
         web.text("{\"ev\":\"reply\",\"cmd\":\"" + esc(op) + "\",\"ok\":" + (ok ? "true" : "false") + ",\"text\":\"" + esc(why) + "\"}"); continue;
       }
       std::string ant; { std::lock_guard<std::mutex> l(g_m); if (g_s.mode != "watch") continue; ant = g_s.set["antenna"]; }
+      if (hd) {
+        const auto h = hd->tick(ant == "auto" ? -1 : ant == "1"); g_lock = h.lock; const double t = now_s(); const bool sp = t - t_spec > .5 && web.viewers() && [&] { double r; if (!hd->samples(p.x, r)) return false; std::lock_guard<std::mutex> l(g_m); g_s.span = r; spectrum(p, g_s.spec); return true; }(); if (sp) t_spec = t;
+        { std::lock_guard<std::mutex> l(g_m); g_s.core = h.ant; g_s.snr = h.lock ? h.snr : NAN; g_s.fps = h.fps; g_s.pieces_s = h.fps; g_s.pct = std::min(100., h.fps / Hd::kPictures * 100); }
+        if (static const bool lg = getenv("SWRX_RATE"); lg && t - t_rate > 2) { t_rate = t; fprintf(stderr, "HDZero %.1f pictures/s, evm %.1f dB, level %.0f, antenna %d, %d steps off, %.3f MS/s, lost %.0f ms, behind %.0f ms, shown %d, picture -> screen %.1f ms\n", h.fps, h.evm, h.level, h.ant, h.cut, h.mhz, double(h.lost) * 30 / h.mhz / 1e3, h.behind, g_view->shown.exchange(0), g_view->last_ms.load()); }
+        fails = 0; std::this_thread::sleep_for(std::chrono::milliseconds(40)); continue;
+      }
       if (chip && chip->can_stream()) {
         static int turn = 0; int best; { std::lock_guard<std::mutex> l(lv.m); if (lv.avg[lv.best ^ 1] > 1.4 * lv.avg[lv.best]) lv.best ^= 1; if (ant != "auto") lv.best = ant == "1"; best = lv.best; }
         const bool probe = ant == "auto" && ++turn >= 24; if (probe) turn = 0;
@@ -200,8 +229,10 @@ int main(int argc, char **argv) {
       { std::lock_guard<std::mutex> l(g_m); if (!probe) { g_s.core = core; const double q = snr_db(pw) + 2.6 * used; g_s.snr = std::isfinite(g_s.snr) ? g_s.snr + .1 * (q - g_s.snr) : q; } if (n % 8 == 0) spectrum(p, g_s.spec); }
       if (!weak) work.push(std::move(p), g_shift);
       if (now_s() - t_rate > 2) { std::lock_guard<std::mutex> l(g_m); g_s.pieces_s = n / (now_s() - t_rate); n = 0; t_rate = now_s(); }
-    } catch (const std::exception &e) { fprintf(stderr, "radio: %s\n", e.what()); if (!strcmp(e.what(), "The chip lost the frequency")) { std::lock_guard<std::mutex> l(g_m); if (g_s.mode == "watch") { g_cmd.push_front("watch " + std::to_string(g_s.watch)); continue; } } { std::lock_guard<std::mutex> l(g_m); if (!taken && !c.empty()) g_cmd.push_front(c); if (g_s.mode == "scan") g_s.mode = "idle", g_s.text = std::string("Scan stopped: ") + e.what(); } if (++fails > 3 || !chip) { pool.drain(); chip.reset(); double b; { std::lock_guard<std::mutex> l(g_m); b = g_s.mode == "watch" ? g_s.watch : 0; g_s.mode = "error"; g_s.text = e.what(); if (b) g_cmd.push_back("watch " + std::to_string(b)); } g_st.reset(); fails = 0; std::this_thread::sleep_for(std::chrono::milliseconds(300)); } }
+    } catch (const Hd::Stuck &e) { fprintf(stderr, "STOP: %s. Nothing more is asked of the chip. Do not load the driver again: restart the Switch.\n", e.what()); dead = true; g_lock = false; mode("error", "The wifi chip has stopped answering. Restart the Switch.");
+    } catch (const std::exception &e) { fprintf(stderr, "radio: %s\n", e.what()); if (!strcmp(e.what(), "The chip lost the frequency")) { std::lock_guard<std::mutex> l(g_m); if (g_s.mode == "watch") { g_cmd.push_front("watch " + std::to_string(g_s.watch)); continue; } } { std::lock_guard<std::mutex> l(g_m); if (!taken && !c.empty()) g_cmd.push_front(c); if (g_s.mode == "scan") g_s.mode = "idle", g_s.text = std::string("Scan stopped: ") + e.what(); } if (++fails > 3 || !chip) { pool.drain(); chip.reset(); hd.reset(); g_hd = false; double b; { std::lock_guard<std::mutex> l(g_m); b = g_s.mode == "watch" ? g_s.watch : 0; g_s.mode = "error"; g_s.text = e.what(); if (b) g_cmd.push_back("watch " + std::to_string(b)); } g_st.reset(); fails = 0; std::this_thread::sleep_for(std::chrono::milliseconds(300)); } }
   }
+  hd.reset();      // gives the firmware its own channel again
   if (chip) { try { chip->tune(0); } catch (const std::exception &) {} }      // the firmware's own channel again
   dec.join(); sta.join(); fflush(nullptr); _exit(0);
 }

@@ -14,12 +14,14 @@ TABLE = {'A': [5865, 5845, 5825, 5805, 5785, 5765, 5745, 5725], 'B': [5733, 5752
          'R': [5658, 5695, 5732, 5769, 5806, 5843, 5880, 5917], 'L': [5362, 5399, 5436, 5473, 5510, 5547, 5584, 5621]}
 CHANNELS = [{'name': f'{b}{i + 1}', 'mhz': m, 'offset': 0, 'ok': 5645 <= m <= 5925} for b, l in TABLE.items() for i, m in enumerate(l)]
 ON_AIR = [(5880, 45, 'NTSC'), (5843, 19, 'PAL')]
+HD_AIR = [(5658, 18, 'HDZero')]
+def on_air(): return HD_AIR if R.set['system'] == 'hdzero' else ON_AIR
 STEPS = 12
 
 
 class Radio:
     state, mode, watch, found, step = 'live', 'idle', 0, [], 0
-    set = {'antenna': 'auto', 'colour': '1', 'comb': '1', 'smooth': '1', 'std': 'auto'}
+    set = {'antenna': 'auto', 'colour': '1', 'comb': '1', 'smooth': '1', 'std': 'auto', 'system': 'analog'}
     commands, clients, scan_at = [], [], 0.0
 
 
@@ -29,10 +31,10 @@ ORIGIN = None  # --origin: one more page that may connect
 EXITS = False  # --exits: "quit" ends the program, as it ends the receiver
 
 
-def base_picture(colour):
-    """A plain scene, 720 x 480, made once: sky, ground, a gate."""
-    if colour not in BASE:
-        w, h, rows = 720, 480, []
+def base_picture(colour, hd=False):
+    """A plain scene, 720 x 480 (HDZero: 960 x 720), made once: sky, ground, a gate."""
+    if (colour, hd) not in BASE:
+        w, h, rows = (960, 720, []) if hd else (720, 480, [])
         for y in range(h):
             row = bytearray()
             for x in range(w):
@@ -44,12 +46,12 @@ def base_picture(colour):
                 if not colour: c = (int(.3 * c[0] + .59 * c[1] + .11 * c[2]),) * 3
                 row += bytes((*c, 255))
             rows.append(row)
-        BASE[colour] = (w, h, b''.join(rows))
-    return BASE[colour]
+        BASE[colour, hd] = (w, h, b''.join(rows))
+    return BASE[colour, hd]
 
 
 def frame(n):
-    w, h, px = base_picture(R.set['colour'] == '1')
+    w, h, px = base_picture(R.set['system'] == 'hdzero' or R.set['colour'] == '1', R.set['system'] == 'hdzero')
     px = bytearray(px)
     white = b'\xff' * (40 * 4)
     x = n * 12 % (w - 40)
@@ -65,7 +67,7 @@ def spectrum(center):
     for i in range(256):
         m = center - 20 + (i + .5) * 40 / 256
         v = -92 + random.gauss(0, 1.2)
-        for f, snr, _ in ON_AIR: v = max(v, -92 + (snr + 6) * math.exp(-((m - f) / 5.5) ** 4) + random.gauss(0, 1.5))
+        for f, snr, _ in on_air(): v = max(v, -92 + (snr + 6) * math.exp(-((m - f) / 5.5) ** 4) + random.gauss(0, 1.5))
         db.append(round(v, 1))
     return {'center_mhz': center, 'span_mhz': 40, 'db': db}
 
@@ -76,7 +78,7 @@ def status():
     if R.mode == 'scan':
         R.step = int((time.time() - R.scan_at) / .5)
         at = 5500 + R.step * 38
-        for f, snr, std in ON_AIR:
+        for f, snr, std in on_air():
             if at > f and not any(x['mhz'] == f for x in R.found):
                 R.found.append({'mhz': f, 'name': next(c['name'] for c in CHANNELS if c['mhz'] == f), 'snr': snr, 'std': std})
         if R.step >= STEPS:
@@ -87,7 +89,7 @@ def status():
                     'scan': {'step': R.step, 'steps': STEPS}, 'spectrum': spectrum(at)}
     s = {'ev': 'status', 'mode': R.mode, 'text': '', 'set': R.set, 'channels': CHANNELS, 'found': R.found}
     if R.mode == 'watch':
-        air = next((a for a in ON_AIR if abs(a[0] - R.watch) < 4), None) if R.state != 'nosignal' else None
+        air = next((a for a in on_air() if abs(a[0] - R.watch) < 4), None) if R.state != 'nosignal' else None
         s |= {'watch_mhz': R.watch, 'tuned_mhz': R.watch, 'antenna': 1 if R.set['antenna'] == '1' else 0, 'lock': bool(air), 'spectrum': spectrum(R.watch),
               'snr_db': round(air[1] + random.gauss(0, .4), 1) if air else 2.1, 'std': air[2] if air else None, 'colour': R.set['colour'] == '1',
               'pieces_s': 190.0, 'refresh_s': .03 if air else None, 'coverage': 1 if air else 0, 'fps': 60.0 if air else 0, 'lines_pct': 99.6 if air else 0}
@@ -196,7 +198,7 @@ class Handler(SimpleHTTPRequestHandler):
                 if R.state != 'silent' and t >= next_status:
                     next_status = t + .5
                     self.say(status())
-                live = R.state == 'live' and R.mode == 'watch' and any(abs(a[0] - R.watch) < 4 for a in ON_AIR)
+                live = R.state == 'live' and R.mode == 'watch' and any(abs(a[0] - R.watch) < 4 for a in on_air())
                 if live and self.acked and t >= next_frame:
                     next_frame, self.acked, n = t + .2, False, n + 1
                     self.write(2, frame(n))

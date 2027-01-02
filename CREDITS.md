@@ -5,6 +5,7 @@ This repository is licensed under the GNU General Public License, version 2 only
 **Code in this repository that comes from others**
 
 - [fpvDROID](https://github.com/Auburn/fpvDROID) (GPL-2.0-only): everything in `swrx/dsp/`, unchanged, taken from the [apoorv1in fork](https://github.com/apoorv1in/fpvDROID) at commit 71b44f8. The page in `swrx/ui/` is fpvDROID's Android menu rebuilt for a browser. fpvDROID is itself a fork of [kepyur](https://github.com/gilankpam/kepyur) (GPL-2.0).
+- [kepyur](https://github.com/gilankpam/kepyur) (GPL-2.0): the HDZero decoder in `swrx/hdzero/hdz/`, at commit 335029f of our fork. Changed: `frontend.cpp`, `frontend.h` and `vec.h` (faster on the Switch, smaller buffer, a looser limit for bad symbols).
 
 **Projects we learnt from, without copying their code**
 
