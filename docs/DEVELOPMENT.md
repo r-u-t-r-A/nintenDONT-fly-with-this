@@ -64,6 +64,7 @@ A few numbers worth remembering:
 | `kmod/` | `swdma`, a tiny kernel module: 4 MB of memory the chip may write to |
 | `swrx/src/` | The receiver, C++20 |
 | `swrx/dsp/` | The colour and picture decoder, taken from fpvDROID |
+| `swrx/hdzero/` | HDZero. `hdz/`: the decoder, taken from fpvDROID. `rx/`: from the chip's recordings to what it wants. Also builds `hdzrx`, a program of its own for recordings and tests |
 | `swrx/ui/` | The page: menu, channel list, on-screen display. Plain JavaScript, no build step |
 | `swrx/mock/` | A stand-in for the receiver, so you can work on the page without a Switch |
 | `swrx/tests/`, `dev/` | Test programs, and scripts to build and measure from a PC |
@@ -157,7 +158,7 @@ They go through `brcmfmac`'s vendor command (nl80211), as root. `tools/fpv_ioctl
 | 0x711, 0x712 | INFO, REGS | Pointers, channel, radio registers |
 | 0x713 | CAPTURE | One short recording |
 | 0x714 | READ | Read packet memory. Phase 8 reads all of it, received wifi packets included, so think before sharing a dump |
-| 0x715, 0x716 | TIMING, GAIN | Read speed; receive gains in use |
+| 0x715, 0x716 | FILTER, GAIN | The receive filter's registers (phase 7: TIMING, read speed); receive gains in use |
 | 0x717 | GRAB | Record at a given time and return packed samples (the old, slow way) |
 | 0x718 | TUNE | Any frequency from 5645 to 5925 MHz; 0 goes back to normal |
 | 0x719 | streaming | See below |
@@ -166,7 +167,8 @@ They go through `brcmfmac`'s vendor command (nl80211), as root. `tools/fpv_ioctl
 
 - **op 13 / op 12**: quiet on and off. Quiet means the chip hears no wifi packets, so nobody but us takes buffers.
 - **op 11**: short recordings, up to four a command. Also used to learn the order of the packet buffers.
-- **op 15**: one long recording, up to 12,288 frames. This is the one that matters. The code is `long_run()` in `phase8.c`.
+- **op 15**: one long recording, up to 12,288 frames. This is the one analog video uses. The code is `long_run()` in `phase8.c`.
+- **op 17**: the same without an end, for HDZero. It goes round and round the 4 MB buffer while a thread on the console reads behind it. One command may take 1.8 s at most, because the driver gives up after 2 s; the receiver asks for 1 s at a time. A word in the chip's memory ends it early. The firmware refuses what does not fit. `fw-patch/tools/e40.py` is the reference for how to ask and how to read.
 
 ### The packet buffers, or why there are "jumps"
 
@@ -188,7 +190,9 @@ This compares every changed byte, disassembles the patch and runs it in an emula
 
 ## The kernel module
 
-`swdma.c` is some 70 lines. It allocates 4 MB of coherent memory on behalf of the wifi chip and shows it as `/dev/swdma`, for root only. Reading the device gives the bus address, mapping it gives the memory. It never talks to the chip.
+`swdma.c` is some 90 lines. It allocates 4 MB of coherent memory on behalf of the wifi chip and shows it as `/dev/swdma`, for root only. Reading the device gives the bus address, mapping it gives the memory. It never talks to the chip.
+
+Mapped from 4 MB on, the same memory comes once more, read only and cached. Reading it that way is 2.5 times as fast, but shows old data unless the reader first throws away what the cache has of that place (`Dev::refresh` in `hdzero/rx/chip.cpp`). HDZero uses it, checks it at the start and after every piece, and goes back to the slow way if it ever is wrong or the module is an older one. `hdzrx memtest /dev/swdma` measures both.
 
 `bash kmod/build.sh` builds it on the Switch. The script looks longer than you would expect because L4T's header package ships helper programs for x86-64, which a Switch can't run. It makes a copy of the headers and rebuilds those helpers.
 
@@ -207,6 +211,20 @@ One process, `swrx`, running as root. Follow a field through it:
 
 Three more files: `flow.cpp` hides missing rows by following the camera's motion, and is only used on the slow way now that hardly any are missing. `web.cpp` is a small HTTP and WebSocket server. `inherit.h` is a mutex with priority inheritance; use it (`Mutex`) for every lock the radio thread might wait for.
 
+### HDZero
+
+`set system hdzero` switches over, `set system analog` back, without loading firmware again. While HDZero is on, `Hd` (`hd.cpp`) has the chip and everything above rests. The channel goes on; the change takes about 3 seconds, because the chip is powered up anew.
+
+HDZero is digital (OFDM, 23.4 MHz wide), so it has to be recorded without a break: 24.8 MS/s with op 17. Threads, in order: a real-time reader copies the frames into a ring (`rx/chip.cpp`) → unpack → resample to 27 MS/s and close the gaps (`rx/receiver.cpp`) → sync → equalize → two threads for the picture blocks → the same window as analog. Good to know:
+
+- **The flight controller's OSD** comes beside the picture as characters (MSP DisplayPort), on a data link of its own (`hdz/datalink.cpp`). `rx/osd.cpp` draws it into the finished picture with the goggles' font (`ui/osd-font.bmp`) and layout, so it is in the window, the page and clips alike. `set osd 0` or the menu's Picture tab turn it off.
+- **It needs most of the processor**, about 3 of 4 cores. Up to the resampler everything is 16-bit whole numbers, which is what made room; `RX_PLAIN` builds the plain version of that code, and both must give the same numbers. When it falls more than 60 ms behind it skips ahead to 10 ms, so the delay stays short. Each skip costs a picture or two.
+- **The recorder restarts some 640 times a second** and loses about 2 µs each time. Gaps up to 3.3 ms keep their place in the picture. Where only a part of a symbol is missing, `hdz/holes.cpp` works it out from the rest.
+- **Blocks received badly are hidden**: they keep what was there before, for ten rows of blocks at a time (`Hide` in the decoder). `SWRX_RATE` tells how many.
+- **Between two recordings 10 ms are missing**, which costs about one picture a second.
+- **Gain** (`Hd::Agc`): a ladder of 18 steps, some 55 dB. Too strong: down at once. Too weak: up when it lasts for three readings. The aim is a level of 58–130. **Antenna**: the other one is tried when the signal stays bad for 0.6 s, or good without a picture for 3 s, and never within 1.5 s of a change of gain.
+- HDZero sits exactly on its channel. Analog tunes 3 MHz beside it.
+
 NTSC uses the fast way described here. PAL goes through the older path and hasn't been tried with a real PAL camera.
 
 ### Settings for testing
@@ -218,7 +236,9 @@ Environment variables. Give them to `dev/run.sh` after `load` or `keep`.
 | `SWRX_RATE=1` | Every 2 s: lines received, pictures, dropped pieces. `run.sh` always sets it |
 | `SWRX_DELAY=1` | Delay inside the receiver, step by step |
 | `SWRX_LATE=1` | Each field that started late, and what held it up |
-| `SWRX_GAIN=1` | Level and gain |
+| `SWRX_GAIN=1` | Level and gain; for HDZero each change of gain and antenna |
+| `SWRX_HDDUMP=1` | HDZero: when there is a good signal but no picture for 1.5 s, the last second goes to `/dev/shm/hdz-N.ring` and `.txt` (134 MB, at most 3). `hdzrx decode hdz-N.ring` plays it |
+| `SWRX_FILTER=off` | HDZero: the receive filter's width, `110` by itself. `off`: as Broadcom has it. `off,110`: each for 10 s in turn ([note 14](notes/14-hdzero-filter.md)) |
 | `SWRX_CALLS=1`, `SWRX_FIELDS=1` | Details of the commands and of single recordings |
 | `SWRX_LOST=1`, `SWRX_TRACK=1` | Pieces the lock turned down; the lock's work |
 | `SWRX_FADE=ms[,1]` | Test: noise instead of signal for that long, every 5 s. `,1` also throws the lock off its place |
@@ -236,7 +256,7 @@ Files saved this way show whatever your camera saw. Keep them out of the reposit
 
 ## The page
 
-`swrx/ui/` is a normal web page in a full-screen Chromium. It gets the status and, if needed, pictures over a WebSocket on port 47800 of the Switch itself, and sends short text commands: `watch 5880`, `stop`, `scan`, `set colour 0`, `view X Y W H`, `quit`.
+`swrx/ui/` is a normal web page in a full-screen Chromium. It gets the status and, if needed, pictures over a WebSocket on port 47800 of the Switch itself, and sends short text commands: `watch 5880`, `stop`, `scan`, `set colour 0`, `set system hdzero`, `view X Y W H`, `quit`.
 
 `view` takes up to eight more rectangles, `view X Y W H  x y w h  x y w h ...`, counted from the picture's corner. They are cut out of our window, so that the page can have something on top of the picture. What shows there is the page itself, without transparency. Try it on a PC with `tests/holes.cpp`.
 
@@ -320,6 +340,7 @@ The [notes](notes/README.md) have the long version of all of this, with the fail
 ## What is left to do
 
 - **Hours of running.** The longest measured run is a little over two minutes. Heat and battery time are unknown.
+- **HDZero**: the chip's filter, which weakens the outermost carriers (the wider one works, but only in a test image: [note 14](notes/14-hdzero-filter.md)), the picture lost between recordings, and 5–7 % of the signal skipped because the processor is full. Never tried with a weak signal, or flying.
 - **PAL** on the fast path. The line and field timing is written for NTSC all through `direct.cpp`.
 - **Weak signal.** Everything was tuned at 25 mW across a room.
 - **Both antennas at once.** The chip has two receivers. We pick the better one and throw the other away.

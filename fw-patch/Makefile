@@ -37,6 +37,14 @@ $(B)/phase%.elf: src/phase%.c src/fpv_ioctl.h src/patch.ld Makefile | $(B)
 $(B)/phase%.patch: $(B)/phase%.elf
 	$(CROSS)objcopy -O binary $< $@
 
+# The work area of 0x719 (WORK in phase8.c) lies behind the code and inside the same space, so the linker script alone would not notice an overlap.
+WORK8 := 0x2110A0
+# saves 60 bytes; the other phases stay as they are, byte for byte
+$(B)/phase8.elf: CFLAGS += -fno-caller-saves
+$(B)/phase8.patch: $(B)/phase8.elf
+	$(CROSS)objcopy -O binary $< $@
+	@n=$$(stat -c %s $@); m=$$(($(WORK8) - $(PATCH_BASE))); echo "phase 8: $$n of $$m bytes"; test $$n -le $$m || { rm -f $@; echo "phase 8 reaches into its work area"; exit 1; }
+
 $(B)/$(NAME).phase2.bin: tools/patch.py $(STOCK) | $(B)
 	$(PY) tools/patch.py 2 $(STOCK) $@
 $(B)/$(NAME).phase3.bin: $(B)/phase3.patch tools/patch.py $(STOCK)
@@ -73,3 +81,15 @@ clean:
 	rm -rf $(B)
 .PHONY: all all-phases prebuilt phase2 phase3 phase8 phase4 phase5 phase6 phase7 verify clean
 .SECONDARY:
+
+# make -j8 model OLD=image.bin: 0x719 op 15 and 17, the real code against a model of recorder, frame maker and DMA (model/sim.c). OLD: an image
+# whose op 11 and 15 must behave exactly the same. Says nothing about what the real chip does with its registers.
+model/sim: model/sim.c model/build.sh | venv
+	bash model/build.sh
+model: phase8 model/sim
+	bash model/stream.sh $(abspath $(B)/$(NAME).phase8.bin)
+	$(if $(OLD),bash model/same.sh $(abspath $(OLD)) $(abspath $(B)/$(NAME).phase8.bin))
+	bash model/mutants.sh $(abspath $(STOCK))
+	$(PY) model/fuzz.py $(abspath $(B)/$(NAME).phase8.bin) 600
+	$(PY) model/e40_test.py
+.PHONY: model

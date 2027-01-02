@@ -14,6 +14,10 @@ View::~View() { { std::lock_guard<std::mutex> l(_m); _stop = true; _cv.notify_al
 #include <X11/Xutil.h>
 #include <X11/extensions/shape.h>
 #include <dlfcn.h>
+#include <pthread.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 // Only what is used of EGL and GLES 2; the Switch has the libraries but not their headers.
 #define FNS(F) F(void *, eglGetDisplay, (void *)) F(unsigned, eglInitialize, (void *, int *, int *)) F(unsigned, eglBindAPI, (unsigned)) F(unsigned, eglChooseConfig, (void *, const int *, void **, int, int *)) \
   F(unsigned, eglGetConfigAttrib, (void *, void *, int, int *)) F(void *, eglCreateContext, (void *, void *, void *, const int *)) F(void *, eglCreateWindowSurface, (void *, void *, unsigned long, const int *)) \
@@ -93,6 +97,7 @@ struct View::X {
 };
 View::View() { if (getenv("DISPLAY") && !(getenv("SWRX_VIEW") && !atoi(getenv("SWRX_VIEW")))) _th = std::thread([this] { run(); }); }
 void View::run() {
+  setpriority(PRIO_PROCESS, id_t(syscall(SYS_gettid)), -15); pthread_setname_np(pthread_self(), "view");      // little work, and seen at once when it waits for the decoders
   X x; double again = 0; std::unique_lock<std::mutex> l(_m);
   while (!_stop) {
     _cv.wait_for(l, std::chrono::milliseconds(200), [&] { return _stop || _px || _moved; });

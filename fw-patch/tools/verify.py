@@ -2,7 +2,8 @@
 """Check the built images: byte diff, disassembly, and emulation of the handler and of
 the firmware's own heap and reclaim code. ROM functions are modelled (no ROM dump).
 verify.py STOCK PREFIX [base|6|7|8]: one part, or without it base, 6 and 7. The parts do not depend on each other.
-In part 8, phase 8 takes the place of phase 7, whose commands it still has."""
+In part 8, phase 8 takes the place of phase 7, whose commands it still has but for 0x715: that reads the receive filter there, TIMING before,
+and has its own tests (t_filter)."""
 import os, random, struct, sys
 from capstone import Cs, CS_ARCH_ARM, CS_MODE_THUMB
 from unicorn import Uc, UC_ARCH_ARM, UC_MODE_THUMB, UC_HOOK_CODE, UC_HOOK_MEM_WRITE, UC_HOOK_MEM_READ, UcError
@@ -17,6 +18,8 @@ LAST = 0x719                             # first command number after phase 7's 
 if PART == "8":
     print("=== phase 8 in the place of phase 7: where it says 7 below, read 8")
     IMG[7] = open(sys.argv[2] + ".phase8.bin", "rb").read(); END[7] = 0x211800; LAST = 0x71A
+FILT = PART == "8"       # 0x715 and the wider filter
+NEED715 = 44 if FILT else 72
 CUR = 5     # image the phase 5 tests run on
 R = [UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3]
 STOP = 0x300000
@@ -430,8 +433,8 @@ def t_capture():
     def broken(name, want, setup, allow_state=False):
         c = Chip(); setup(c); s0 = c.state(); res = []
         for cmd, q, n in ((0x713, req, 204), (0x716, struct.pack("<I", cl.KEY), 52), (0x714, cl.READ_REQ.pack(cl.KEY, 0, 4, 0), 32),
-                          (0x715, cl.TIME_REQ.pack(cl.KEY, 0), 72)):
-            if cmd in (0x714, 0x715) and want in (5, 6): continue
+                          (0x715, cl.TIME_REQ.pack(cl.KEY, 0), NEED715)):
+            if cmd in (0x714, 0x715)[:1 if FILT else 2] and want in (5, 6): continue
             st = struct.unpack_from("<I", c.io(cmd, q, n), 4)[0]; res.append((st, c.clean, c.ret))
         why = same(s0, c.state())
         check("%s: status %d, nothing changed" % (name, want), all(r == (want, True, 0) for r in res) and not why, str(res) + why if why or not all(r[0] == want for r in res) else "")
@@ -456,7 +459,7 @@ def t_capture():
     check("  the firmware's failure flag is left for its own watchdog", c.rd(HW + 0x144) == 5 and c.rd(HW + 0xF0) == 1)
 
     c = Chip(); s0 = c.state(); res = []
-    for cmd, need in ((0x713, 204), (0x714, 16), (0x715, 72), (0x716, 52), (0x711, 24), (0x712, 12), (0x710, 4)):
+    for cmd, need in ((0x713, 204), (0x714, 16), (0x715, NEED715), (0x716, 52), (0x711, 24), (0x712, 12), (0x710, 4)):
         for n in {0, 3, need - 1}:
             c.io(cmd, b"", n); res.append(c.ret == 0xFFFFFFF2 and c.clean)
     c.io(0x714, cl.READ_REQ.pack(cl.KEY, 0, 1024, 0), 16 + 4095); res.append(c.ret == 0xFFFFFFF2)
@@ -475,10 +478,21 @@ def t_read():
     c = Chip(); s0 = c.state(); ok = True
     for q in ((0, 0, 4, 0), (cl.KEY, 0, 0, 0), (cl.KEY, 0, 1025, 0), (cl.KEY, end, 1, 0), (cl.KEY, end - 1, 2, 0), (cl.KEY, 0xFFFFFFFF, 2, 0), (cl.KEY, 0, 4, 2)):
         ok &= struct.unpack_from("<I", c.io(0x714, struct.pack("<4I", *q), 8192), 4)[0] == 2
-    ok &= struct.unpack_from("<I", c.io(0x715, cl.TIME_REQ.pack(cl.KEY, 16385), 72), 4)[0] == 2
+    ok &= struct.unpack_from("<I", c.io(0x715, cl.TIME_REQ.pack(0 if FILT else cl.KEY, 16385), 72), 4)[0] == 2
     ok &= struct.unpack_from("<I", c.io(0x716, b"\0\0\0\0", 52), 4)[0] == 2
     check("bad read, timing and gain requests rejected without a register access", ok and not c.accesses)
 
+    if not FILT: t_timing()
+
+    c = Chip(); s0 = c.state(); r = cl.cmd_gain(c.io)
+    check("gain read: values from the cached registers, state restored", r["gains"][:3] == [5, 6, 2] and r["gains"][3:6] == [5, 5, 0]
+          and r["cached"] == (0x16A, 0x554) and r["regs"][0x6DC] == 0x16A and c.clean and not same(s0, c.state()), same(s0, c.state()))
+    c = Chip(); s0 = c.state(); b4 = c.io(0x712, b"", 12)
+    check("0x712 still works", struct.unpack("<6H", b4) == tuple(c.phy[x] for x in (0x492, 0x538, 0x552, 0x554, 0x556)) + (0,) and not same(s0, c.state()))
+    c.io(0x711, b"", 24); check("0x711 still works", struct.unpack_from("<4s4IH", bytes(c.u.mem_read(ARG, 24)))[1:] == (WLC, BAND, PI, AC, 0xD09D))
+
+
+def t_timing():
     c = Chip(); s0 = c.state(); r = cl.cmd_timing(c.io, 100)
     check("timing: burst matches, state restored", r["mismatches"] == 0 and r["changes"] == 4095 and c.clean and not same(s0, c.state())
           and c.port_reads == 6 * 4096, "instructions per word %s" % [round(t / 4096, 1) for t in r["ticks"]])
@@ -487,12 +501,50 @@ def t_read():
     c = Chip(); c.mem = [7] * 0x6000
     check("timing: constant data shows as 0 changes", cl.cmd_timing(c.io)["changes"] == 0)
 
-    c = Chip(); s0 = c.state(); r = cl.cmd_gain(c.io)
-    check("gain read: values from the cached registers, state restored", r["gains"][:3] == [5, 6, 2] and r["gains"][3:6] == [5, 5, 0]
-          and r["cached"] == (0x16A, 0x554) and r["regs"][0x6DC] == 0x16A and c.clean and not same(s0, c.state()), same(s0, c.state()))
-    c = Chip(); s0 = c.state(); b4 = c.io(0x712, b"", 12)
-    check("0x712 still works", struct.unpack("<6H", b4) == tuple(c.phy[x] for x in (0x492, 0x538, 0x552, 0x554, 0x556)) + (0,) and not same(s0, c.state()))
-    c.io(0x711, b"", 24); check("0x711 still works", struct.unpack_from("<4s4IH", bytes(c.u.mem_read(ARG, 24)))[1:] == (WLC, BAND, PI, AC, 0xD09D))
+
+def t_filter():
+    print("--- the wider filter")
+    REGS = (0x723, 0x735, 0x738, 0x923, 0x935, 0x938); TAB = (0x140, 0x360, 0x150, 0x370, 0x141, 0x361, 0x151, 0x371, 0x441, 0x440, 0x443, 0x442)
+    def go(f, core=0, hang=False, grab=False, gain=0, c=None):
+        c = c or Chip(); c.hang = hang; s0 = c.state(); seen = []; w = []; d0 = c.s[0x8710]
+        def d(e):
+            if c.phy[0x467] & 1 and not seen: seen.append(tuple(c.phy[r] for r in REGS))
+            return d0(e)
+        c.s[0x8710] = d; wr = c._wr
+        q = bytearray(cl.pack_capture(2000, flags=gain, timeout=30)); struct.pack_into("<H", q, 14, core | f << 4)
+        if grab: b = c.io(0x717, bytes(q) + struct.pack("<IHBBIBBH", 0, 100, 2, 3, 0, 1, 0, 0), 232)
+        else: b = c.io(0x713, bytes(q), 204)
+        return struct.unpack_from("<I", b, 4)[0], seen[0] if seen else None, same(s0, c.state()), c, s0
+    for core in (0, 1):
+        for f in (0x200, 0x3FF, 0x200 | 2 | 3 << 3 | 5 << 6):
+            for kw in ({}, dict(grab=True), dict(gain=1), dict(hang=True)):
+                st, seen, why, c, s0 = go(f, core, **kw); o = [s0[0][r] for r in REGS]; w = []
+                for k in (0, 3): w += [o[k] | 0x818, o[k + 1] & ~0x3F00 | (f & 7) << 8 | (f >> 3 & 7) << 11, o[k + 2] & ~7 | f >> 6 & 7]
+                check("filter %03x, antenna %d %s: set while recording, both antennas, all else in place, put back" % (f, core, kw),
+                      st == (1 if kw.get("hang") else 0) and seen == tuple(w) and not why and c.clean and (kw.get("hang") or c.armed_with[0x19F] == 0x40 | core << 8), why + str(seen))
+    st, seen, why, c, s0 = go(0); check("no filter asked for: registers untouched", st == 0 and seen == tuple(s0[0][r] for r in REGS) and not why)
+    ok = True
+    for f in (1, 0x1FF, 0x400, 0x600, 0xFFF):
+        st, seen, why, c, s0 = go(f); ok &= st == 2 and seen is None and not why and not c.accesses
+    check("filter: 5 bad values rejected without a register access", ok)
+    for reg in REGS:      # a register that does not take its old value back is reported
+        c = Chip(); w0 = c._wr; n = [0]
+        def bad(u, t, a, size, v, _, reg=reg, c=c, n=n):
+            if a - D11 == 0x3FC and size == 4 and v & 0xFFFF == reg or a - D11 == 0x3FE and c.d16(0x3FC) == reg:
+                n[0] += 1
+                if n[0] == 2: c.phy[reg] ^= 0x8000
+        c.u.hook_add(UC_HOOK_MEM_WRITE, bad, begin=D11, end=D11 + 0xFFF)
+        st, seen, why, c, s0 = go(0x3FF, c=c); check("filter: %03x not put back is reported" % reg, st == 0x100 and n[0] == 2, "%#x %d" % (st, n[0]))
+    c = Chip(); got = []
+    def table(e):                 # the firmware's own table read, 0x1B92D8, asks for this
+        c.calls.append("table"); return 0
+    def rd(e):
+        sp = e.u.reg_read(UC_ARM_REG_SP); got.append((e.r(1), e.r(2), e.r(3), e.rd(sp), c.rd(HW + 0xF0), c.u.mem_read(PI + 0x3E2, 1)[0])); e.u.mem_write(e.rd(sp + 4), struct.pack("<H", 0x1000 + e.r(3))); return 0
+    c.s[0x1B92D8] = rd; s0 = c.state(); b = c.io(0x715, struct.pack("<I", cl.KEY), 44); why = same(s0, c.state())
+    check("filter read: registers and table, one 16-bit word each, MAC stopped, lock held, nothing changed", struct.unpack("<II18H", b) == (cl.KEY, 0) + tuple(s0[0][r] for r in REGS) + tuple(0x1000 + t for t in TAB)
+          and got == [(7, 1, t, 16, 1, 1) for t in TAB] and not why and c.clean and c.ret == 0, why)
+    c = Chip(); s0 = c.state(); c.io(0x715, struct.pack("<I", cl.KEY), 44); why = same(s0, c.state())
+    check("filter read: the same through the firmware's own table read", c.calls.count("table") == 12 and not why and c.clean, why)
 
 
 def t_grab():
@@ -587,5 +639,6 @@ if PART in ("", "6"):
 if PART == "8": handler_tests(7)
 if PART in ("", "7", "8"):
     CUR = 7; print("=== the same tests on phase " + (PART or "7")); t_capture(); t_read(); t_client(); t_grab(); t_slow()
+    if FILT: t_filter()
 print("FAILED: %d" % fails if fails else "all checks passed")
 sys.exit(bool(fails))

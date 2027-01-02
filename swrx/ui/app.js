@@ -14,8 +14,8 @@ const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
 // ---------------------------------------------------------------- settings of the page, kept in this browser
 const DEFAULTS = {
-  mhz: 0, band: 'U', tab: 0, recent: [], aspect: '4:3', size: 100, osd: true, nosignal: 'dim',
-  brightness: 100, contrast: 100, saturation: 100, span: 'live', autoRecord: false, autoStop: false,
+  mhz: 0, band: 'U', tab: 0, recent: [], aspect: '4:3', size: 100, osd: true, fcOsd: true, nosignal: 'dim',
+  brightness: 100, contrast: 100, saturation: 100, span: 'live', system: 'analog', autoRecord: false, autoStop: false,
 };
 const s = { ...DEFAULTS };
 try { Object.assign(s, JSON.parse(localStorage.getItem('swrx') || '{}')); } catch {}
@@ -127,6 +127,8 @@ function change(k, v) {
   if (send(`set ${k} ${v}`)) held.set(k, { v, at: now() });
   render();
 }
+/** HDZero instead of analog video: the receiver's setting "system". */
+const hdzero = () => setting('system', 'analog') === 'hdzero';
 function scan() {
   if (st.mode === 'scan') { userStopped = true; return send('stop'); }
   userStopped = false;
@@ -345,6 +347,8 @@ function onStatus(m) {
   // a channel from last time is tuned again only when the receiver has nothing to do
   if (!resumed && m.mode && m.mode !== 'starting') {
     resumed = true;
+    if (m.mode === 'idle' && s.system === 'hdzero' && !hdzero()) change('system', 'hdzero'); // as last time
+    if (!s.fcOsd && setting('osd', '1') === '1') change('osd', '0');
     if (m.mode === 'idle' && s.mhz && !userStopped && !blocked(channelAt(s.mhz, 1)?.name)) tune(s.mhz);
   }
   if (m.mode === 'scan') scanEnded = false;
@@ -368,7 +372,7 @@ function takeLevel() {
   if (!step || barsFor(m - 2) > step || barsFor(m + 2) < step) step = barsFor(m);
 }
 const stepWord = (n) => ['–', 'Bad', 'Weak', 'Good', 'Strong'][n], stepTone = (n) => ['', 'bad', 'mid', 'good', 'good'][n];
-const received = () => { const p = num(st.lines_pct); return p == null ? '' : `${Math.round(p)}% of lines`; };
+const received = () => { const p = num(st.lines_pct); return p == null ? '' : `${Math.round(p)}% of ${hdzero() ? 'pictures' : 'lines'}`; };
 const progress = () => (st.scan?.steps ? `Step ${st.scan.step ?? 0} of ${st.scan.steps}` : 'Looking for video') + (num(st.tuned_mhz) == null ? '' : ` · ${Math.round(st.tuned_mhz)} MHz`);
 /** The tone, the headline over the preview, the line along the top and its action (MainActivity.menuState). */
 function describe() {
@@ -425,6 +429,7 @@ function render() {
     $('osd-snr').className = $('osd-bars').className = stepTone(step);
     const n = step;
     if (+$('osd-bars').dataset.n !== n) { $('osd-bars').dataset.n = n; $('osd-bars').replaceChildren(signalBars(n)); }
+    text($('osd-of'), `of ${hdzero() ? 'pictures' : 'lines'} received`);
     text($('osd-ref'), pct == null ? '–' : `${Math.round(pct)}%`);
     $('osd-ref').className = pct == null ? '' : pct >= 95 ? 'good' : pct >= 80 ? 'mid' : 'bad';
   }
@@ -592,7 +597,8 @@ function peek(e) {
   layout();
 }
 const pill = (t, run) => { const b = el('button', 'pill', t); b.onclick = run; return b; };
-const barsFor = (snr) => (snr >= 35 ? 4 : snr >= 25 ? 3 : snr >= 15 ? 2 : 1);
+// HDZero needs about 13 dB, and more than 20 makes no better picture; analog gets better all the way
+const barsFor = (snr) => (hdzero() ? (snr >= 20 ? 4 : snr >= 16 ? 3 : snr >= 13 ? 2 : 1) : snr >= 35 ? 4 : snr >= 25 ? 3 : snr >= 15 ? 2 : 1);
 function signalBars(n) {
   const e = el('span', 'bars');
   for (let i = 0; i < 4; i++) e.append(el('i', i < n ? 'l' : ''));
@@ -673,10 +679,15 @@ function foundWords() {
   if (st.mode === 'scan') return 'Nothing yet';
   if (!up) return 'Shows once the receiver answers';
   if (scanEnded) return 'The last scan found no video';
-  return reach ? `Scan looks for video on the ${reach.size} channels within reach` : 'Scan looks for video';
+  return hdzero() ? 'Scan looks for HDZero on its 12 channels' : reach ? `Scan looks for video on the ${reach.size} channels within reach` : 'Scan looks for video';
 }
 
 function channelPage() {
+  const system = seg('Video system', [['analog', 'Analog'], ['hdzero', 'HDZero']], () => setting('system', 'analog'), (v) => {
+    if (st.mode === 'watch') forgetPicture();
+    keep('system', v);
+    change('system', v);
+  });
   const long = el('span'), picker = bandPicker(), grid = el('div', 'tiles'), foot = scanFoot(), none = el('p', 'note');
   const sigs = chips(foundItems), say = el('span', 'say'), last = chips(recentItems), lastRow = el('div', 'list', el('h3', '', 'Recent'), last);
   const tiles = [];
@@ -687,11 +698,12 @@ function channelPage() {
     return Object.assign(t, { b, f, sig, n: -1 });
   })();
   return {
-    title: 'Channel', nodes: [el('div', 'head', long, picker), none, grid, foot, el('div', 'list', el('h3', '', 'Found'), say, sigs), lastRow],
+    title: 'Channel', nodes: [row('Video system', 'What the transmitter sends. HDZero is digital, 720p', system), el('div', 'head', long, picker), none, grid, foot, el('div', 'list', el('h3', '', 'Found'), say, sigs), lastRow],
     render() {
       const list = chans(s.band), heard = found(), all = s.band === 'U';
       text(long, all ? 'All within reach' : BANDS.find(([b]) => b === s.band)[1] + (dead(s.band) ? ': none within reach' : ''));
       picker.sync();
+      system.sync();
       const t = list.length ? '' : reach ? 'The receiver names no channel it can tune.' : 'The channels show once the receiver answers.';
       text(none, t);
       none.hidden = !t;
@@ -739,6 +751,8 @@ function picturePage() {
     toggle('Fast picture', 'New pictures about twice as often, with half the detail from top to bottom', ...host('fast')),
     toggle('Smooth lines', 'A steady picture with clean diagonals instead of stair steps', ...host('smooth')),
   ];
+  const stdRow = row('Standard', 'Auto follows the camera', std);
+  const fc = toggle('Flight controller\'s display', 'Battery, warnings and the rest of Betaflight\'s OSD, drawn into the picture', () => setting('osd', '1') === '1', (v) => { keep('fcOsd', v); change('osd', v ? '1' : '0'); });
   const sliders = [['Brightness', 'brightness'], ['Contrast', 'contrast'], ['Saturation', 'saturation']].map(([t, k]) => slider(t, k, k === 'saturation' ? 0 : 50, k === 'saturation' ? 200 : 150, redraw));
   const reset = row('Reset the picture', 'Brightness, contrast and saturation back to 100%', pill('Reset', () => {
     for (const k of ['brightness', 'contrast', 'saturation']) keep(k, 100);
@@ -746,11 +760,14 @@ function picturePage() {
     redraw();
   }));
   return {
-    title: 'Picture', nodes: [...live, row('Standard', "Auto follows the camera", std), ...sliders, reset],
+    title: 'Picture', nodes: [...live, stdRow, fc, ...sliders, reset],
     render() {
+      for (const e of [...live, stdRow]) e.hidden = hdzero(); // those work on analog video only
+      fc.hidden = !hdzero(); // in analog video it is part of the camera's picture
       live.forEach((e) => e.sync());
+      fc.sync();
       std.sync();
-      const grey = setting('colour', '0') === '1' && st.colour === false, words = live[0].querySelector('small');
+      const grey = !hdzero() && setting('colour', '0') === '1' && st.colour === false, words = live[0].querySelector('small');
       text(words, grey ? 'On, but the picture is black and white: the receiver gets no colour out of this signal at present' : 'Off: black and white, with less processing');
       words.classList.toggle('warn', grey);
       text(sliders[2].querySelector('b'), grey ? 'Saturation (no effect without colour)' : 'Saturation');

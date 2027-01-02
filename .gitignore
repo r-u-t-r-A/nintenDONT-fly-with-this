@@ -24,3 +24,5 @@ captures/
 *.ppm
 # your own address and user name
 /dev/ssh.conf
+/fw-patch/model/sim
+/swrx/hdzero/hdzrx

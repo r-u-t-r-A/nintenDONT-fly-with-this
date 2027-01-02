@@ -4,7 +4,7 @@ Instructions for coding agents. People should start with [docs/DEVELOPMENT.md](d
 
 ## What this is
 
-An analog 5.8 GHz FPV receiver running on a Nintendo Switch under L4T Ubuntu. It uses the console's own BCM4356 wifi chip. A firmware patch records raw IQ and sends it by DMA into Linux memory; `swrx` (C++20) decodes NTSC and draws it.
+An analog and HDZero 5.8 GHz FPV receiver running on a Nintendo Switch under L4T Ubuntu. It uses the console's own BCM4356 wifi chip. A firmware patch records raw IQ and sends it by DMA into Linux memory; `swrx` (C++20) decodes NTSC and draws it.
 
 You are probably on a PC and **not** on the Switch. Nothing below `/dev/swdma` can be tested without the console.
 
@@ -30,6 +30,7 @@ Run what fits your change. All of this works on a PC.
 | Changed | Run |
 | --- | --- |
 | `swrx/src`, `swrx/dsp` | `bash swrx/build.sh`, then `bash dev/bench/recover.sh /tmp/recover && /tmp/recover` (every row: `not within 4 s: 0 of 6`) |
+| `swrx/hdzero`, `swrx/src/hd.*` | `bash swrx/build.sh`, then `bash dev/bench/hdzero.sh /tmp/hdt && /tmp/hdt` (`all as expected`; needs 1 GB). For the decoder also `bash swrx/hdzero/build.sh && bash swrx/hdzero/test.sh`, 15 s on a PC: three rows at 23.6 and 25.5 MS/s are known to fail, every row at 24.8 must pass |
 | `swrx/ui` | `node --check swrx/ui/app.js`, then look at it with `python3 swrx/mock/mock.py` |
 | `fw-patch` | `cd fw-patch && make -j4 verify STOCK=/path/to/stock.bin` (all parts must pass) |
 | `*.sh` | `bash -n FILE` |
@@ -38,7 +39,7 @@ Run what fits your change. All of this works on a PC.
 
 `src/view.cpp` is mostly compiled out on x86. Changes there only get a real compile on the Switch (`dev/push.sh`, then `dev/push.sh wait`).
 
-The emulator does not cover command 0x719 (streaming). "verify passed" says nothing about changes to `long_run()` or `stream()`; say so in your report.
+`make model STOCK=...` in `fw-patch` runs op 15 and 17 against a model of the chip. The emulator of `verify` does not cover command 0x719 (streaming). "verify passed" says nothing about changes to `long_run()` or `stream()`; say so in your report.
 
 If `fw-patch/src/phase7.c`, `phase8.c`, `tune_draft.c`, `fpv_ioctl.h` or `patch.ld` changed on purpose: `make prebuilt`, and put the new hashes into `fw/SHA256SUMS`. Otherwise `fw/make-images.sh` fails or ships the old patch.
 
@@ -66,7 +67,7 @@ If `fw-patch/src/phase7.c`, `phase8.c`, `tune_draft.c`, `fpv_ioctl.h` or `patch.
 - C++20, no dependencies beyond X11 at link time; EGL and GLES are loaded at run time. The page is plain JavaScript with no build step or packages.
 - Lines are long and dense in `swrx/src`. Match the file you are in and don't reformat code you aren't changing.
 - Comments say why, in plain words, with numbers where there are any.
-- `swrx/dsp` comes from fpvDROID. Keep changes there small and mark them.
+- `swrx/dsp` comes from fpvDROID, `swrx/hdzero/hdz` from fpvDROID by way of m21 (`hdz/holes.*` is ours). Keep changes there small and mark them.
 - Docs: short sentences, plain words. Update `docs/DEVELOPMENT.md` when you change an interface, a setting or a limit. `docs/notes/` is a dated lab notebook: add to it, don't rewrite it.
 
 ## Reporting
