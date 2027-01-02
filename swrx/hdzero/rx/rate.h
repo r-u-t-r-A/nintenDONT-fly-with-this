@@ -15,11 +15,13 @@ struct FilterSpec {
   double cut = 1.0;        // -6 dB point over half the input rate
   double beta = 3.0;       // Kaiser. (Taps fitted to HDZero's band by least squares have a smaller error on paper and were 0.3 dB
                            // worse on a real recording; 16 taps were 0.1 dB better for 1.4 times the time.)
-  bool interpolate = false;  // 64 phases, the taps interpolated linearly between them; false: the nearest of 256
-                             // (off by 1/512 sample at most: an error 54 dB down, a third less work)
 };
 
-// Polyphase filter. State carries over calls: any cutting up of the input gives the same output. Nothing it can do
+// Samples here are 16-bit whole numbers, 16384 = full scale: the chip's 12 bits times 8 (stream.h centre()), so that the mean can be
+// taken off them to an eighth. As floats they were twice the memory, and everything done with them took about twice as long on the Switch.
+constexpr int UNIT = 16384;
+
+// Polyphase filter, the nearest of 256 phases (off by 1/512 sample at most: an error 54 dB down), its taps in 1/16384. State carries over calls: any cutting up of the input gives the same output. Nothing it can do
 // wrong is large: all below half the input rate stays (the equalizer takes the slope at the edges out with the
 // channel), and what lies above, the images, falls outside the carriers as long as the input is wider than the signal.
 class RateResampler {
@@ -28,19 +30,18 @@ class RateResampler {
   void set_rate(double in_rate) { step_ = in_rate / OUT_RATE; }  // at any time, without a jump
   double rate() const { return step_ * OUT_RATE; }
   // At most n * 27e6 / rate + 2 values to out. Returns how many.
-  size_t process(const float *re, const float *im, size_t n, cf *out);
+  size_t process(const int16_t *re, const int16_t *im, size_t n, cf *out);
   // `lost` input samples are missing here: zeros, and the fraction by moving the filter. out as for process(lost + 1).
   size_t gap(double lost, cf *out);
   size_t room(double n) const { return size_t(n / step_) + 4; }
  private:
-  template <int TAPS, bool LINEAR> size_t run(cf *out);
-  template <int TAPS> size_t run(cf *out) { return linear_ ? run<TAPS, true>(out) : run<TAPS, false>(out); }
-  static constexpr int BLOCK = 4096;
-  int taps_, phases_;
-  bool linear_;
-  double step_, pos_;            // input samples per output; place of the next output in re_ / im_
-  std::vector<float> h_;         // per phase: the taps (linear_: then their steps to the next phase)
-  std::vector<float> re_, im_;
+  template <int TAPS> size_t run(const int16_t *re, const int16_t *im, int fill, cf *out);
+  size_t run(const int16_t *re, const int16_t *im, int fill, cf *out);   // all outputs re[0 .. fill) is enough for, from pos_ on
+  static constexpr int PHASES = 256;
+  int taps_;
+  double step_, pos_;            // input samples per output; place of the next output, counted from re_[0]
+  std::vector<int16_t> h_;       // per phase: the taps
+  std::vector<int16_t> re_, im_;   // the last samples, which the next outputs still read: fill_ of them
   int fill_;
 };
 
@@ -57,6 +58,6 @@ struct ClockGuess { bool ok = false; double ppm = 0, quality = 0; };
 ClockGuess estimate_clock(const cf *y, const std::vector<std::pair<size_t, size_t>> &pieces, double range_ppm = 1500);
 
 // The same from the input: resamples at `nominal`, measures, and again at the rate found. 0 = not found.
-double estimate_rate(const float *re, const float *im, const std::vector<std::pair<size_t, size_t>> &pieces, double nominal, double *quality = nullptr);
+double estimate_rate(const int16_t *re, const int16_t *im, const std::vector<std::pair<size_t, size_t>> &pieces, double nominal, double *quality = nullptr);
 
 }  // namespace rx

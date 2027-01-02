@@ -1,5 +1,7 @@
 #include "stream.h"
 
+#include <cstdio>
+
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -14,6 +16,12 @@
 #include <thread>
 
 #include "hdz_restore.h"
+#include "rate.h"
+
+#if defined(__aarch64__) && !defined(RX_PLAIN)   // RX_PLAIN: as on a PC, to compare the two
+#include <arm_neon.h>
+#define RX_NEON
+#endif
 
 namespace rx {
 
@@ -27,12 +35,12 @@ Unpacker::Unpacker(double rate) {
 }
 
 // One equation a frame: word 15 from its neighbours. And the proof: would the choice have been right?
-void Unpacker::learn(const int16_t *f) {
-  const int q = f[2 * 15 + 1];
+void Unpacker::learn(const int16_t *w) {
+  const int q = w[15];
   double x[HDZ_L];
   int32_t s = 0;
   for (int k = 0; k < HDZ_L; k++) {
-    const int v = f[2 * (16 + k) + 1] + f[2 * (14 - k) + 1] - 2 * int(HDZ_DC);
+    const int v = w[16 + k] + w[14 - k] - 2 * int(HDZ_DC);
     x[k] = v, s += taps_[k] * v;
   }
   const int e = ((s + (1 << 13)) >> 14) + int(HDZ_DC), lo = (q & 255) - (q < 0 ? 2048 : 0);
@@ -64,42 +72,98 @@ void Unpacker::solve() {  // Cholesky; a little added to the diagonal, or a stro
   std::memset(a_, 0, sizeof a_), std::memset(b_, 0, sizeof b_), eq_ = 0;
 }
 
-size_t Unpacker::run(uint8_t *frames, size_t n_frames, float *re, float *im) {
-  constexpr float S = 1.0f / 2048;
+// The first word's Q (hdz_restore.h says how; the same sums): its low byte and its sign are right, near: the 14 words before and after it
+static inline int16_t restored(int q, int32_t s) {
+  const int e = ((s + (1 << 13)) >> 14) + int(HDZ_DC), lo = (q & 255) - (q < 0 ? 2048 : 0), n = (e - lo + 128) >> 8;
+  return int16_t(lo + 256 * std::clamp(n, 0, 7));
+}
+
+size_t Unpacker::run(const uint8_t *frames, size_t n_frames, int16_t *re, int16_t *im) {
+  constexpr int M = FRAME_SAMPLES;
+  static_assert(M == 30 && BACK == 16);
   size_t dirt = 0;
-  int16_t w[64];
-  for (size_t f = 0; f < n_frames; f++, frames += FRAME_BYTES, re += FRAME_SAMPLES, im += FRAME_SAMPLES) {
-    std::memcpy(w, frames, sizeof w);
+  const int16_t *before = prev_.data();          // the BACK words of Q before this frame
+#ifdef RX_NEON
+  int16x8_t b0 = vld1q_s16(before), b1 = vld1q_s16(before + 8);
+#endif
+  for (size_t f = 0; f < n_frames; f++, frames += FRAME_BYTES, re += M, im += M) {
+    const auto *const w = reinterpret_cast<const int16_t *>(frames);
     // bits 12-15 must all be the sign, bit 11. Of the first word's Q bits 8-11 are 0
-    const bool first = (w[1] & 0x0F00) == 0 && ((w[1] >> 12 & 15) == 0 || (w[1] >> 12 & 15) == 15);
-    const int16_t q0 = w[1];
-    w[1] = first ? 0 : 0x7FFF;
-    unsigned off = 0;
-    for (int i = 0; i < 2 * FRAME_SAMPLES; i++) off |= unsigned(uint16_t(w[i] + 2048)) >> 12;
+    const int q0 = w[1];
+    const bool first = (q0 & 0x0F00) == 0 && ((q0 >> 12 & 15) == 0 || (q0 >> 12 & 15) == 15);
     bool whole = true;
+    int32_t s = 0;
+#ifdef RX_NEON
+    int16x8x2_t a = vld2q_s16(w), b = vld2q_s16(w + 16), c = vld2q_s16(w + 32), d = vld2q_s16(w + 44);   // words 0, 8, 16 and, once more in part, 22 on
+    a.val[1] = vsetq_lane_s16(first ? 0 : 0x7FFF, a.val[1], 0);
+    const int16x8_t half = vdupq_n_s16(2048);
+    const auto up = [&](const int16x8x2_t &v) { return vorrq_u16(vreinterpretq_u16_s16(vaddq_s16(v.val[0], half)), vreinterpretq_u16_s16(vaddq_s16(v.val[1], half))); };
+    vst1q_s16(re, a.val[0]), vst1q_s16(re + 8, b.val[0]), vst1q_s16(re + 16, c.val[0]), vst1q_s16(re + 22, d.val[0]);
+    vst1q_s16(im, a.val[1]), vst1q_s16(im + 8, b.val[1]), vst1q_s16(im + 16, c.val[1]), vst1q_s16(im + 22, d.val[1]);
+    const bool off = vmaxvq_u16(vorrq_u16(vorrq_u16(up(a), up(b)), vorrq_u16(up(c), up(d)))) >> 12;
+#else
+    unsigned over = 0;
+    for (int i = 0; i < M; i++) re[i] = w[2 * i], im[i] = w[2 * i + 1];
+    im[0] = first ? 0 : 0x7FFF;
+    for (int i = 0; i < M; i++) over |= uint16_t(re[i] + 2048) | uint16_t(im[i] + 2048);
+    const bool off = over >> 12;
+#endif
     if (off)
-      for (int i = 0; i < FRAME_SAMPLES; i++)
-        if ((uint16_t(w[2 * i] + 2048) | uint16_t(w[2 * i + 1] + 2048)) >> 12) w[2 * i] = w[2 * i + 1] = 0, dirt++, whole = false;
-    if (first) w[1] = q0, hdz_restore_first(prev_.data(), w, taps_);
-    if (whole && (n_++ % 32 == 0 || (fit && !fits_))) learn(w);
-    for (int i = 0; i < FRAME_SAMPLES; i++) re[i] = float(w[2 * i]) * S, im[i] = float(w[2 * i + 1]) * S;
-    std::memcpy(prev_.data(), w, sizeof w);
+      for (int i = 0; i < M; i++)
+        if ((uint16_t(re[i] + 2048) | uint16_t(im[i] + 2048)) >> 12) re[i] = im[i] = 0, dirt++, whole = false;
+#ifdef RX_NEON
+    if (off) a.val[1] = vld1q_s16(im), b.val[1] = vld1q_s16(im + 8), c.val[1] = vld1q_s16(im + 16), d.val[1] = vld1q_s16(im + 22);
+    if (first) {   // words 1 .. 16 after it, and those before it from the last one back
+      const auto back = [](int16x8_t v) { v = vrev64q_s16(v); return vextq_s16(v, v, 4); };
+      const int16x8_t two = vdupq_n_s16(2 * int(HDZ_DC)), t0 = vld1q_s16(taps_), t1 = vld1q_s16(taps_ + 8);
+      const int16x8_t x0 = vsubq_s16(vaddq_s16(vextq_s16(a.val[1], b.val[1], 1), back(b1)), two), x1 = vsubq_s16(vaddq_s16(vextq_s16(b.val[1], c.val[1], 1), back(b0)), two);
+      int32x4_t m = vmlal_high_s16(vmull_s16(vget_low_s16(x0), vget_low_s16(t0)), x0, t0);
+      m = vmlal_high_s16(vmlal_s16(m, vget_low_s16(x1), vget_low_s16(t1)), x1, t1);
+      s = vaddvq_s32(m);
+    }
+    b0 = vextq_s16(b.val[1], c.val[1], 6), b1 = d.val[1];
+#else
+    if (first) for (int k = 0; k < HDZ_L; k++) s += taps_[k] * (im[1 + k] + before[BACK - 1 - k] - 2 * int(HDZ_DC));
+    before = im + M - BACK;
+#endif
+    if (first) im[0] = restored(q0, s);
+    if (whole && (n_++ % 32 == 0 || (fit && !fits_))) learn(im);
   }
+  if (n_frames) std::copy(im - BACK, im, prev_.begin());
   return dirt;
+}
+
+float mean(const int16_t *x, size_t n) {
+  int64_t all = 0;
+  for (size_t at = 0; at < n; at += 65536) { int32_t s = 0; for (size_t i = at; i < std::min(n, at + 65536); i++) s += x[i]; all += s; }
+  return n ? float(double(all) / double(n)) : 0;
+}
+
+void centre(int16_t *x, size_t n, float mean) {
+  constexpr int UP = UNIT / 2048;
+  const int16_t m = int16_t(std::lround(mean * float(UP)));
+  for (size_t i = 0; i < n; i++) x[i] = int16_t(x[i] * UP - m);
 }
 
 void StartList::add(const Start &s, double rate, std::vector<Start> &out) {
   const size_t have = last_.size(), m = have ? s.n - last_.back().n - 1 : 0;
+  const double told = rate;
   for (size_t R = 1; m && m < 1000 && R <= 5 && R < have; R++) {
     const Start *h[6];
     for (size_t i = 0; i <= R; i++) h[i] = &last_[have - 1 - R + i];
     if (h[R]->n - h[0]->n != R) break;
     std::vector<Start> f;
     Start p = last_.back();
+    // the rate by the chip's own clock, if it did not rest in between: the one told is not good enough (Gap)
+    double ran = 0;
+    for (size_t i = 0; i <= m; i++) ran += double(h[i % R + 1]->stopped - h[i % R]->first);
+    rate = ran / (double(int32_t(s.us - p.us)) - double(m + 1) * StartClock::USUAL) * 1e6;
+    if (!(std::abs(rate / told - 1) < 2e-3)) rate = told;
+    double us = p.us;
     for (size_t i = 0; i <= m; i++) {
       const Start &a = *h[i % R], &b = *h[i % R + 1];
       const uint64_t idle = b.first - b.stopped, len = b.first - a.first;
-      p = {p.n + 1, p.first + len, p.first + len - idle, p.us + uint32_t(std::llround(double(len - idle) / rate * 1e6 + StartClock::USUAL))};
+      p = {p.n + 1, p.first + len, p.first + len - idle, uint32_t(uint64_t(std::llround(us += double(len - idle) / rate * 1e6 + StartClock::USUAL)))};
       if (i < m) f.push_back(p);
     }
     if (p.first != s.first) continue;
@@ -111,14 +175,21 @@ void StartList::add(const Start &s, double rate, std::vector<Start> &out) {
   while (last_.size() > 8) last_.pop_front();
 }
 
+void Gap::at_rate(double rate) {
+  if (us < 0) return;
+  const double d = us - had / rate * 1e6;      // the recorder rested for d
+  const bool usual = std::abs(d - StartClock::USUAL) < StartClock::NEAR;
+  lost = (usual ? StartClock::USUAL : std::max(0.0, d)) * rate / 1e6 - idle;
+  loose = usual ? 1 : 10;                      // (variances: some samples, and the timer's 25)
+}
+
 Gap StartClock::next(uint64_t first, uint64_t stopped, uint32_t us, double rate) {
   Gap g{first, 0, 0};
   if (any_) {
     const uint64_t stop = std::clamp(stopped, std::min(first_, first), first);
-    const double idle = double(first - stop), d = double(int32_t(us - us_)) - double(int64_t(stop - first_)) / rate * 1e6;  // the recorder rested for d
-    g.lost = (std::abs(d - USUAL) < NEAR ? USUAL : std::max(0.0, d)) * rate / 1e6 - idle;
-    g.loose = std::abs(d - USUAL) < NEAR ? 1 : 10;   // (variances: some samples, and the timer's 25)
-    g.bad = int(std::min(idle, 4096.0)) + 3;   // after a stall a stop is noted up to 3 late
+    g.idle = double(first - stop), g.us = std::max(0.0, double(int32_t(us - us_))), g.had = double(int64_t(stop - first_));
+    g.at_rate(rate);
+    g.bad = int(std::min(g.idle, 4096.0)) + 3;   // after a stall a stop is noted up to 3 late
   }
   any_ = true, first_ = first, us_ = us;
   return g;
@@ -214,6 +285,47 @@ bool Ring::take_gap(uint64_t upto, Gap &g) {
   g = gaps_[o % GAPS];
   out_.store(o + 1, std::memory_order_release);
   return true;
+}
+
+uint64_t Ring::save(const std::string &path, double rate, uint64_t n) const {
+  const uint64_t to = written.load(std::memory_order_acquire), from = to - std::min({to, n, uint64_t(frames) * 3 / 4});
+  FILE *f = fopen((path + ".ring").c_str(), "wb"), *t = f ? fopen((path + ".txt").c_str(), "w") : nullptr;
+  bool ok = t != nullptr;
+  for (uint64_t at = from; ok && at < to;) {
+    const size_t k = size_t(std::min<uint64_t>({to - at, 8192, frames - at % frames}));
+    ok = fwrite(&mem[size_t(at % frames) * FRAME_BYTES], FRAME_BYTES, k, f) == k, at += k;
+  }
+  if (t) {
+    fprintf(t, "%.3f\n", rate);
+    const size_t in = in_.load(std::memory_order_acquire);
+    for (size_t i = in - std::min(in, GAPS - 64); i < in; i++)
+      if (const Gap g = gaps_[i % GAPS]; g.at > from * FRAME_SAMPLES && g.at < to * FRAME_SAMPLES) fprintf(t, "%llu %.3f %d %g %.0f %.0f %.0f\n", (unsigned long long)(g.at - from * FRAME_SAMPLES), g.lost, g.bad, double(g.loose), g.us, g.had, g.idle);
+    ok &= fclose(t) == 0;
+  }
+  if (f) ok &= fclose(f) == 0;
+  return ok ? to - from : 0;
+}
+
+RingFile read_ring(const std::string &txt) {
+  RingFile r;
+  FILE *f = fopen(txt.c_str(), "r");
+  if (!f) throw std::runtime_error("cannot read " + txt);
+  unsigned long long at;
+  double lost, loose, us, had, idle;
+  int bad;
+  char line[256];
+  if (!fgets(line, sizeof line, f) || sscanf(line, "%lf", &r.rate) != 1) r.rate = 0;
+  while (fgets(line, sizeof line, f)) {
+    const int k = sscanf(line, "%llu %lf %d %lf %lf %lf %lf", &at, &lost, &bad, &loose, &us, &had, &idle);
+    if (k < 4) break;
+    Gap g{at, lost, bad, float(loose)};
+    if (k == 7) g.us = us, g.had = had, g.idle = idle;
+    else if (!r.gaps.empty() && r.rate > 0)    // the first such files had four numbers: the others follow from them
+      g.idle = std::max(0, bad - 3), g.had = double(at - r.gaps.back().at) - g.idle, g.us = (lost + g.idle + g.had) / r.rate * 1e6;
+    r.gaps.push_back(g);
+  }
+  fclose(f);
+  return r;
 }
 
 size_t RingSource::read(uint8_t *dst, size_t max, uint64_t &skipped) {

@@ -5,7 +5,9 @@ This repository is licensed under the GNU General Public License, version 2 only
 **Code in this repository that comes from others**
 
 - [fpvDROID](https://github.com/Auburn/fpvDROID) (GPL-2.0-only): everything in `swrx/dsp/`, unchanged, taken from the [apoorv1in fork](https://github.com/apoorv1in/fpvDROID) at commit 71b44f8. The page in `swrx/ui/` is fpvDROID's Android menu rebuilt for a browser. fpvDROID is itself a fork of [kepyur](https://github.com/gilankpam/kepyur) (GPL-2.0).
-- [kepyur](https://github.com/gilankpam/kepyur) (GPL-2.0): the HDZero decoder in `swrx/hdzero/hdz/`, at commit 335029f of our fork. Changed: `frontend.cpp`, `frontend.h` and `vec.h` (faster on the Switch, smaller buffer, a looser limit for bad symbols).
+- [fpvDROID](https://github.com/Auburn/fpvDROID) (GPL-2.0-only), once more: the HDZero decoder in `swrx/hdzero/hdz/` and its helpers `half.h`, `lanes.h`, `pixels.h` and `vec.h` one folder up. Its commit 05a1d1d, by way of [m21](https://github.com/bananafan2015/m21). It grew out of [kepyur](https://github.com/gilankpam/kepyur)'s (GPL-2.0), which we had before. Changed: namespace `hkp` instead of `kp`; `frontend`, `pilots`, `skip_count` and `frames.cpp` (smaller buffer, looser limit for bad symbols, holes in the signal, pictures from the first one on), marked `swrx:`. `holes.h` and `holes.cpp` are ours.
+
+- The font of HDZero's on-screen display, `swrx/ui/osd-font.bmp`, unchanged: Betaflight's as the HDZero goggles have it, by way of fpvDROID (MIT, [notice](swrx/ui/osd-font.LICENSE.txt)). `swrx/hdzero/rx/osd.cpp` follows fpvDROID's `osd_draw.cpp` in where the characters go.
 
 **Projects we learnt from, without copying their code**
 

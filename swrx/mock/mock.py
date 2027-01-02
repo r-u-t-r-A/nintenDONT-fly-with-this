@@ -21,7 +21,7 @@ STEPS = 12
 
 class Radio:
     state, mode, watch, found, step = 'live', 'idle', 0, [], 0
-    set = {'antenna': 'auto', 'colour': '1', 'comb': '1', 'smooth': '1', 'std': 'auto', 'system': 'analog'}
+    set = {'antenna': 'auto', 'colour': '1', 'comb': '1', 'smooth': '1', 'std': 'auto', 'osd': '1', 'system': 'analog'}
     commands, clients, scan_at = [], [], 0.0
 
 

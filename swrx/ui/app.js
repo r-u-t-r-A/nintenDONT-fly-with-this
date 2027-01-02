@@ -14,7 +14,7 @@ const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
 // ---------------------------------------------------------------- settings of the page, kept in this browser
 const DEFAULTS = {
-  mhz: 0, band: 'U', tab: 0, recent: [], aspect: '4:3', size: 100, osd: true, nosignal: 'dim',
+  mhz: 0, band: 'U', tab: 0, recent: [], aspect: '4:3', size: 100, osd: true, fcOsd: true, nosignal: 'dim',
   brightness: 100, contrast: 100, saturation: 100, span: 'live', system: 'analog', autoRecord: false, autoStop: false,
 };
 const s = { ...DEFAULTS };
@@ -348,6 +348,7 @@ function onStatus(m) {
   if (!resumed && m.mode && m.mode !== 'starting') {
     resumed = true;
     if (m.mode === 'idle' && s.system === 'hdzero' && !hdzero()) change('system', 'hdzero'); // as last time
+    if (!s.fcOsd && setting('osd', '1') === '1') change('osd', '0');
     if (m.mode === 'idle' && s.mhz && !userStopped && !blocked(channelAt(s.mhz, 1)?.name)) tune(s.mhz);
   }
   if (m.mode === 'scan') scanEnded = false;
@@ -751,6 +752,7 @@ function picturePage() {
     toggle('Smooth lines', 'A steady picture with clean diagonals instead of stair steps', ...host('smooth')),
   ];
   const stdRow = row('Standard', 'Auto follows the camera', std);
+  const fc = toggle('Flight controller\'s display', 'Battery, warnings and the rest of Betaflight\'s OSD, drawn into the picture', () => setting('osd', '1') === '1', (v) => { keep('fcOsd', v); change('osd', v ? '1' : '0'); });
   const sliders = [['Brightness', 'brightness'], ['Contrast', 'contrast'], ['Saturation', 'saturation']].map(([t, k]) => slider(t, k, k === 'saturation' ? 0 : 50, k === 'saturation' ? 200 : 150, redraw));
   const reset = row('Reset the picture', 'Brightness, contrast and saturation back to 100%', pill('Reset', () => {
     for (const k of ['brightness', 'contrast', 'saturation']) keep(k, 100);
@@ -758,10 +760,12 @@ function picturePage() {
     redraw();
   }));
   return {
-    title: 'Picture', nodes: [...live, stdRow, ...sliders, reset],
+    title: 'Picture', nodes: [...live, stdRow, fc, ...sliders, reset],
     render() {
       for (const e of [...live, stdRow]) e.hidden = hdzero(); // those work on analog video only
+      fc.hidden = !hdzero(); // in analog video it is part of the camera's picture
       live.forEach((e) => e.sync());
+      fc.sync();
       std.sync();
       const grey = !hdzero() && setting('colour', '0') === '1' && st.colour === false, words = live[0].querySelector('small');
       text(words, grey ? 'On, but the picture is black and white: the receiver gets no colour out of this signal at present' : 'Off: black and white, with less processing');

@@ -45,7 +45,7 @@ std::string num(double v, int d = 1) { if (!std::isfinite(v)) return "null"; cha
 
 Mutex g_m; std::condition_variable g_cv; std::deque<std::string> g_cmd; std::atomic<bool> g_quit{false};
 struct State { std::string mode = "starting", text; double watch = 0; int tuned = 0, core = 0; double snr = NAN; double pieces_s = 0, fps = 0; int step = 0, steps = 0; std::vector<Found> found; std::vector<float> spec; double span = 20, pct = NAN;
-  std::map<std::string, std::string> set{{"antenna", "auto"}, {"colour", "1"}, {"comb", "0"}, {"smooth", "1"}, {"std", "auto"}, {"fast", "1"}, {"system", "analog"}}; } g_s;
+  std::map<std::string, std::string> set{{"antenna", "auto"}, {"colour", "1"}, {"comb", "0"}, {"smooth", "1"}, {"std", "auto"}, {"fast", "1"}, {"osd", "1"}, {"system", "analog"}}; } g_s;
 Stitcher g_st; Direct g_di; std::atomic<double> g_shift{0}, g_copy_ms{0}; std::atomic<int> g_gen{0}; std::atomic<bool> g_dense{false}, g_lock{false}, g_colour{false}, g_hd{false};      // g_hd: HDZero has the chip
 void on_signal(int) { g_quit = true; }
 
@@ -154,10 +154,10 @@ int main(int argc, char **argv) {
   const auto open_chip = [&] { hd.reset(); g_hd = false; chip = std::make_unique<Chip>(ifn); try { chip->prepare(); chip->on_piece([&pool, c = chip.get()](const Raw &r) { pool.push(c, r, g_shift); }); g_dense = chip->can_stream(); } catch (...) { chip.reset(); throw; } };
   const auto want_hd = [&] { std::lock_guard<std::mutex> l(g_m); return replay.empty() && g_s.set["system"] == "hdzero"; };
   const auto open_hd = [&] { if (hd) return; work.drain(); pool.drain(); g_st.reset(); chip.reset(); g_hd = true; g_lock = false; g_colour = true;      // from here on the chip is hd's alone
-    hd = std::make_unique<Hd>(ifn, [&web](Hd::Px &b) {
-      const bool own = g_view->on(); constexpr size_t n = size_t(Hd::W) * Hd::H; static double page = 0;
-      const Hd::Px px = b; if (own) { g_view->show(px, Hd::W, Hd::H); b.reset(); }      // (the window only reads it, and gives it back by buffer(), which this same thread asks for)
-      if (const double t = now_s(); web.viewers() && t - page > (own ? 1 : .1)) { page = t; auto q = std::make_shared<Picture>(); q->w = Hd::W; q->h = Hd::H; q->ms = std::chrono::duration<double, std::milli>(std::chrono::system_clock::now().time_since_epoch()).count(); const auto *p = reinterpret_cast<const uint8_t *>(px->data()); q->px.assign(p, p + 4 * n); web.picture(q); } }); hd->buffer = [] { return g_view->buffer(); }; };      // 2.7 MB each: the page gets ten a second at most, the cores are busy
+    hd = std::make_unique<Hd>(ifn, [&web](Hd::Px &b, int w, int h) {
+      const bool own = g_view->on(); const size_t n = size_t(w) * size_t(h); static double page = 0;
+      const Hd::Px px = b; if (own) { g_view->show(px, w, h); b.reset(); }      // (the window only reads it, and gives it back by buffer(), which this same thread asks for)
+      if (const double t = now_s(); web.viewers() && t - page > (own ? 1 : .1)) { page = t; auto q = std::make_shared<Picture>(); q->w = w; q->h = h; q->ms = std::chrono::duration<double, std::milli>(std::chrono::system_clock::now().time_since_epoch()).count(); const auto *p = reinterpret_cast<const uint8_t *>(px->data()); q->px.assign(p, p + 4 * n); web.picture(q); } }); hd->buffer = [] { return g_view->buffer(); }; if (!hd->osd_font(ui + "/osd-font.bmp")) fprintf(stderr, "no OSD: %s/osd-font.bmp is missing or no font\n", ui.c_str()); };      // 2.7 MB each: the page gets ten a second at most, the cores are busy
   while (!g_quit) {
     std::string c; { std::unique_lock<std::mutex> l(g_m); const bool run = g_s.mode == "watch"; if (g_cmd.empty() && !run) g_cv.wait_for(l, std::chrono::milliseconds(200)); if (!g_cmd.empty()) { c = g_cmd.front(); g_cmd.pop_front(); } }
     bool taken = false;
@@ -176,7 +176,7 @@ int main(int argc, char **argv) {
         else if (op == "stop" && hd) { g_lock = false; hd->stop(); mode("idle", ""); std::lock_guard<std::mutex> l(g_m); g_s.snr = NAN; g_s.fps = 0; }
         else if (op == "stop") {  work.drain(); pool.drain(); g_st.reset(); mode("idle", ""); }
         else if (op == "quit") g_quit = true;
-        else if (op == "set") { static const std::map<std::string, std::string> allow{{"antenna", " 0 1 auto "}, {"colour", " 0 1 "}, {"comb", " 0 1 "}, {"smooth", " 0 1 "}, {"fast", " 0 1 "}, {"std", " auto ntsc pal "}, {"system", " analog hdzero "}}; const auto a = allow.find(k); ok = a != allow.end() && !v.empty() && a->second.find(" " + v + " ") != std::string::npos;
+        else if (op == "set") { static const std::map<std::string, std::string> allow{{"antenna", " 0 1 auto "}, {"colour", " 0 1 "}, {"comb", " 0 1 "}, {"smooth", " 0 1 "}, {"fast", " 0 1 "}, {"osd", " 0 1 "}, {"std", " auto ntsc pal "}, {"system", " analog hdzero "}}; const auto a = allow.find(k); ok = a != allow.end() && !v.empty() && a->second.find(" " + v + " ") != std::string::npos;
           if (ok && k == "system") { std::lock_guard<std::mutex> l(g_m); if (g_s.set[k] != v) { g_s.set[k] = v; g_s.found.clear(); g_s.snr = NAN; g_s.fps = 0; g_lock = false; if (g_s.mode == "watch") g_cmd.push_front("watch " + std::to_string(g_s.watch)); } }      // the same channel, the other way
           else if (ok) { { std::lock_guard<std::mutex> l(g_m); g_s.set[k] = v; } if (k == "std") { work.drain(); pool.drain(); g_st.set_std(v == "ntsc" ? 1 : v == "pal" ? 2 : 0); g_gen++; } if (k == "fast") g_st.set_fast(v == "1"), g_di.fast = v == "1"; if (k == "colour") { g_st.set_colour(v == "1"); g_di.colour = v == "1"; if (!g_dense) g_gen++; } } else why = "not a setting"; }
         else if (op == "scan" && want_hd()) {
@@ -195,11 +195,11 @@ int main(int argc, char **argv) {
         else ok = false, why = "unknown command";
         web.text("{\"ev\":\"reply\",\"cmd\":\"" + esc(op) + "\",\"ok\":" + (ok ? "true" : "false") + ",\"text\":\"" + esc(why) + "\"}"); continue;
       }
-      std::string ant; { std::lock_guard<std::mutex> l(g_m); if (g_s.mode != "watch") continue; ant = g_s.set["antenna"]; }
+      std::string ant; { std::lock_guard<std::mutex> l(g_m); if (g_s.mode != "watch") continue; ant = g_s.set["antenna"]; if (hd) hd->osd = g_s.set["osd"] == "1"; }
       if (hd) {
         const auto h = hd->tick(ant == "auto" ? -1 : ant == "1"); g_lock = h.lock; const double t = now_s(); const bool sp = t - t_spec > .5 && web.viewers() && [&] { double r; if (!hd->samples(p.x, r)) return false; std::lock_guard<std::mutex> l(g_m); g_s.span = r; spectrum(p, g_s.spec); return true; }(); if (sp) t_spec = t;
-        { std::lock_guard<std::mutex> l(g_m); g_s.core = h.ant; g_s.snr = h.lock ? h.snr : NAN; g_s.fps = h.fps; g_s.pieces_s = h.fps; g_s.pct = std::min(100., h.fps / Hd::kPictures * 100); }
-        if (static const bool lg = getenv("SWRX_RATE"); lg && t - t_rate > 2) { t_rate = t; fprintf(stderr, "HDZero %.1f pictures/s, evm %.1f dB, level %.0f, antenna %d, %d steps off, %.3f MS/s, lost %.0f ms, behind %.0f ms, shown %d, picture -> screen %.1f ms\n", h.fps, h.evm, h.level, h.ant, h.cut, h.mhz, double(h.lost) * 30 / h.mhz / 1e3, h.behind, g_view->shown.exchange(0), g_view->last_ms.load()); }
+        { std::lock_guard<std::mutex> l(g_m); g_s.core = h.ant; g_s.snr = h.lock ? h.snr : NAN; g_s.fps = h.fps; g_s.pieces_s = h.fps; if (const double q = std::min(100., h.fps / h.full * 100); std::isfinite(g_s.pct)) g_s.pct += .02 * (q - g_s.pct); else if (q > 0) g_s.pct = q; }      // (over 2 s: single ones jump with each change of gain)
+        if (static const bool lg = getenv("SWRX_RATE"); lg && t - t_rate > 2) { const double dt = t - t_rate; t_rate = t; static Hd::Now before; if (h.pictures < before.pictures) before = {}; int tuned; { std::lock_guard<std::mutex> l(g_m); tuned = g_s.tuned; } fprintf(stderr, "HDZero %d %s %.1f pictures/s, bad blocks %.2f %%, evm %.1f dB, level %.0f, antenna %d, %d steps off, %.3f MS/s, lost %.0f ms, behind %.0f ms, copying %.0f ms/s%s, shown %d, picture -> screen %.1f ms%s\n", tuned, h.mode, h.fps, h.bad, h.evm, h.level, h.ant, h.cut, h.mhz, double(h.lost) * 30 / h.mhz / 1e3, h.behind, std::max(0., h.copy - before.copy) / dt * 1e3, h.stale ? " (OLD DATA OUT OF THE CACHE)" : "", g_view->shown.exchange(0), g_view->last_ms.load(), h.pictures == before.pictures ? (" | NO PICTURE: " + Hd::why(h, before)).c_str() : ""); before = h; }
         fails = 0; std::this_thread::sleep_for(std::chrono::milliseconds(40)); continue;
       }
       if (chip && chip->can_stream()) {

@@ -16,7 +16,7 @@ void nap(double us) { std::this_thread::sleep_for(std::chrono::duration<double, 
 
 FakeDev::FakeDev(const std::vector<uint8_t> &air, double rate, double ratio, FakeSpec s) : air_(air), n_air_(air.size() / 128 * 30), rate_(rate), ratio_(ratio), s_(s), mem_(size_t(RING_FRAMES) * 32), g_(s.seed) {
   for (auto [a, b] : s.runs) for (int q = a; q <= b; q++) buf_.push_back(q);
-  mem = reinterpret_cast<uint8_t *>(mem_.data()), ram = ram_, bus = 0xFF400000;
+  mem = reinterpret_cast<uint8_t *>(mem_.data()), cached = s.cached ? mem : nullptr, ram = ram_, bus = 0xFF400000;
   set(LIVE + 8, 1);   // left over from before
   begin();
 }
@@ -32,6 +32,7 @@ std::vector<uint8_t> FakeDev::io(uint32_t cmd, const void *in, size_t nin, size_
   if (dead_) { asked_after_death++; throw Refused("dead", EIO); }
   if (cmd == 0x710) { std::memcpy(out.data(), "FPV3", 4); return out; }
   if (cmd == 0x718) { held = false; return out; }
+  if (cmd == 0x715) { if (!s_.filter) throw Refused("too short", 14); const uint32_t h[2] = {K, r32(0) == K ? 0u : 2u}; if (r32(0) == K) faults.push_back("the filter read"); std::memcpy(out.data(), h, 8); return out; }
   if (cmd != 0x719) return out;
   const uint32_t op = r32(4);
   uint32_t x[27] = {K};
@@ -61,6 +62,10 @@ std::vector<uint8_t> FakeDev::io(uint32_t cmd, const void *in, size_t nin, size_
   bool right = r32(16) == want && nr == s_.runs.size();
   for (size_t i = 0; i < s_.runs.size(); i++) { const auto &q = s_.runs[(k0 + i) % s_.runs.size()]; right = right && r32(92 + 8 * i) == 0x5000u + 128 * uint32_t(q.first) && r32(96 + 8 * i) == 128 * uint32_t(q.second - q.first + 1); }
   if (!right) faults.push_back("wrong place or runs");
+  const uint32_t core = r16(46), wide = core >> 4;
+  if (wide && (!s_.filter || wide >> 9 != 1)) { faults.push_back("a filter the firmware does not take"); x[1] = 2; return reply(); }
+  if ((core & 15) > 1) faults.push_back("antenna");
+  width = wide ? int(wide & 511) : -1;
   if (limit < 1 || limit > 1800 || total & 127 || total > 1 << 22 || r16(44) < 320 || r16(44) > 500 || r32(12) != bus) faults.push_back("request out of bounds");
   const int me = ++n17_;
   if (s_.dead_at && me == s_.dead_at) { dead_ = true; throw Refused("driver", EIO); }

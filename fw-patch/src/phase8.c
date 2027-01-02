@@ -15,7 +15,7 @@
 
 #define FPV_CMD_CAPTURE 0x713
 #define FPV_CMD_READ    0x714
-#define FPV_CMD_TIMING  0x715
+#define FPV_CMD_FILTER  0x715           /* phases 5 to 7 have TIMING here, the read speed: there was no room for both */
 #define FPV_CMD_GAIN    0x716
 
 #define FPV_CMD_GRAB    0x717
@@ -26,7 +26,6 @@
 #define BUF_WORDS       0x5000u         /* 20,480 words, below the d11 templates */
 #define READ_MAX        1024u
 #define DUMP_WORDS      0x20000u        /* test image: READ may go on to the end of the packet memory */
-#define TIME_WORDS      4096u
 #define TIMEOUT_MAX     10000u          /* x 10 us = 100 ms; the driver gives up at 2 s */
 
 enum { ST_OK, ST_TIMEOUT, ST_BAD_ARG, ST_NO_PHY, ST_NOT_UP, ST_MAC_ERR, ST_MAC_STUCK,
@@ -67,13 +66,6 @@ struct grab_req {                       /* 56 bytes */
 struct grab_rep { u32 key, status, tsf0, tsf1, rstart, n, late, mhz; };     /* then n x (I, Q) */
 struct read_req { u32 key, start, count, burst; };
 struct read_rep { u32 key, status, start, count; };     /* then count words */
-struct time_req { u32 key, start; };
-struct time_rep {                       /* 72 bytes */
-    u32 key, status, words, mhz;
-    u32 ticks[4], tsf[4];               /* firmware calls, single, burst, burst + store */
-    u32 mismatches, first_mismatch, changes, now;
-    u32 pmcr, tsf_now;
-};
 struct gain_rep {                       /* 52 bytes */
     u32 key, status;
     u8 gains[14];
@@ -258,6 +250,30 @@ static void ratio_set(struct phy *p, u32 r)
     phy_wr(p, 0x199, (phy_rd(p, 0x199) & ~0x180u) | (r >> 24 & 3) << 7);
 }
 
+/* The receive low-pass filter, wider while recording (notes/14): HDZero asks for it. The same override as the firmware's own calibration sets
+ * (0x1B3ECE), for both antennas: 0x735 bits 10:8 and 13:11 and 0x738 bits 2:0 are the widths of its three stages, 0x723 bits 3, 4 and 11
+ * make them count. f: bits 2:0, 5:3 and 8:6, in that order; in a request above the antenna, core = antenna | (0x200 | f) << 4. */
+static u32 filter(struct phy *p, u32 f, u16 *s, u32 undo)
+{
+    u32 o, bad = 0;
+    for (o = 0; o < 0x400; o += 0x200, s += 3) {
+        if (undo) {
+            phy_wr(p, 0x723 + o, s[0]);
+            phy_wr(p, 0x735 + o, s[1]);
+            phy_wr(p, 0x738 + o, s[2]);
+            bad |= (phy_rd(p, 0x723 + o) ^ s[0]) | (phy_rd(p, 0x735 + o) ^ s[1]) | (phy_rd(p, 0x738 + o) ^ s[2]);
+        } else {
+            s[0] = phy_rd(p, 0x723 + o);
+            s[1] = phy_rd(p, 0x735 + o);
+            s[2] = phy_rd(p, 0x738 + o);
+            phy_wr(p, 0x735 + o, (s[1] & ~0x3F00u) | (f & 0x3F) << 8);
+            phy_wr(p, 0x738 + o, (s[2] & ~7u) | (f >> 6 & 7));
+            phy_wr(p, 0x723 + o, s[0] | 0x818);
+        }
+    }
+    return bad;
+}
+
 static u32 stream(struct phy *p, struct cap_req *q);
 static void capture(u32 wlc, struct cap_req *q, struct cap_rep *a, const struct grab_req *g)
 {
@@ -267,6 +283,9 @@ static void capture(u32 wlc, struct cap_req *q, struct cap_rep *a, const struct 
     u16 gsave[8], total[2];
     u16 *b = a->before;
     u32 ratio = 0, slow = g ? g->slow : 0;
+    u32 wide = q->core >> 4;
+    u16 fsave[6];
+    q->core &= 15;
 
     a->status = ST_BAD_ARG;
     if (q->key != FPV_KEY || !q->count)
@@ -281,6 +300,8 @@ static void capture(u32 wlc, struct cap_req *q, struct cap_rep *a, const struct 
     if ((q->flags & ~(7u | F_OVER | F_SEND)) || (q->flags & 3) == 3)
         return;
     if ((q->flags & F_GAIN_GIVEN) && !gains_ok(q->gains))
+        return;
+    if (wide && wide >> 9 != 1)
         return;
 
     if ((a->status = phy_open(wlc, p)) != ST_OK)
@@ -302,6 +323,8 @@ static void capture(u32 wlc, struct cap_req *q, struct cap_rep *a, const struct 
             copy(a->gains, q->gains, 14);
         gain_ovr(p, 0, a->gains, gsave);
     }
+    if (wide)
+        filter(p, wide, fsave, 0);
 
     if (slow > 2) {
         ratio = ratio_get(p);
@@ -353,6 +376,8 @@ static void capture(u32 wlc, struct cap_req *q, struct cap_rep *a, const struct 
         ratio_set(p, ratio);
         a->mhz |= ratio >> 10 << 16;    /* the normal ratio, 2.14 */
     }
+    if (wide)
+        wide = filter(p, 0, fsave, 1);      /* not 0: not as it was */
     if (q->flags & 3)
         gain_ovr(p, 1, 0, gsave);
     deaf(p, 0);
@@ -375,6 +400,8 @@ static void capture(u32 wlc, struct cap_req *q, struct cap_rep *a, const struct 
     for (i = 17; i < NREG; i++)
         if (a->after[i] != b[i])
             a->status |= ST_NOT_RESTORED;
+    if (wide)
+        a->status |= ST_NOT_RESTORED;
     if (g && g->slow > 2 && (!slow || ratio_get(p) != ratio))
         a->status |= slow ? ST_NOT_RESTORED : ST_BAD_ARG;
     leave(p);
@@ -519,83 +546,28 @@ static __attribute__((noinline)) int grab(u32 wlc, u8 *arg, u32 len)
 
 #include "tune_draft.c"
 
-static void timing(u32 wlc, struct time_req *q, struct time_rep *a)
+/* What the filter is set to, and what the radio's sequence table (7) has for it. Only reads. */
+#define table_rd(p, off, to) ((void (*)(u32, u32, u32, u32, u32, void *))FN(0x1B92D8))((p)->pi, 7, 1, off, 16, to)
+struct filt_rep { u32 key, status; u16 regs[6], table[12]; };   /* 44 bytes; table: low and high word, antenna 0 and 1, at 20, 40 and 80 MHz */
+static void filter_read(u32 wlc, u32 key, struct filt_rep *a)
 {
+    static const u16 regs[6] = { 0x723, 0x735, 0x738, 0x923, 0x935, 0x938 };
+    static const u16 table[12] = { 0x140, 0x360, 0x150, 0x370, 0x141, 0x361, 0x151, 0x371, 0x441, 0x440, 0x443, 0x442 };  /* as 0x1BBF78 has them */
     struct phy ph, *p = &ph;
-    u32 buf[64], i, j, pass, s, t, u, port, last = 0;
-    v32 *data;
+    u32 i;
 
     a->status = ST_BAD_ARG;
-    if (q->key != FPV_KEY || q->start > BUF_WORDS - TIME_WORDS)
+    if (key != FPV_KEY)
         return;
     if ((a->status = phy_open(wlc, p)) != ST_OK)
         return;
-    data = &D32(p, 0x134);
-    phyreg_enter(p);
-    port = D32(p, 0x130);
-
-    for (pass = 0; pass < 4; pass++) {
-        s = irq_off();
-        u = TSF(p);
-        t = cycles();
-        if (pass == 0) {
-            for (i = 0; i < TIME_WORDS; i++) {
-                port_addr(p, (q->start + i) << 2);
-                (void)port_word(p);
-            }
-        } else if (pass == 1) {
-            for (i = 0; i < TIME_WORDS; i++) {
-                D32(p, 0x130) = (q->start + i) << 2;
-                (void)*data;
-            }
-        } else if (pass == 2) {
-            D32(p, 0x130) = q->start << 2;
-            for (i = 0; i < TIME_WORDS / 8; i++) {
-                (void)*data; (void)*data; (void)*data; (void)*data;
-                (void)*data; (void)*data; (void)*data; (void)*data;
-            }
-        } else {
-            D32(p, 0x130) = q->start << 2;
-            for (i = 0; i < TIME_WORDS / 64; i++)
-                for (j = 0; j < 64; j += 8) {
-                    v32 *o = buf + j;
-                    o[0] = *data; o[1] = *data; o[2] = *data; o[3] = *data;
-                    o[4] = *data; o[5] = *data; o[6] = *data; o[7] = *data;
-                }
-        }
-        a->ticks[pass] = cycles() - t;
-        a->tsf[pass] = TSF(p) - u;
-        irq_restore(s);
-    }
-
-    /* Compare a burst with the firmware's own one-word reads, 64 words at a time. */
-    a->first_mismatch = 0xFFFFFFFFu;
-    for (i = 0; i < TIME_WORDS; i += 64) {
-        s = irq_off();
-        D32(p, 0x130) = (q->start + i) << 2;
-        for (j = 0; j < 64; j++)
-            buf[j] = *data;
-        for (j = 0; j < 64; j++) {
-            port_addr(p, (q->start + i + j) << 2);
-            t = port_word(p);
-            if (t != buf[j]) {
-                if (!a->mismatches)
-                    a->first_mismatch = i + j;
-                a->mismatches++;
-            }
-            if (i + j && t != last)     /* constant data would match by accident */
-                a->changes++;
-            last = t;
-        }
-        irq_restore(s);
-    }
-    D32(p, 0x130) = port;
-    a->words = TIME_WORDS;
-    a->mhz = BOOT_MHZ;
-    __asm__ volatile("mrc p15, 0, %0, c9, c12, 0" : "=r"(a->pmcr));
-    a->tsf_now = TSF(p);
-    a->now = cycles();
-    phyreg_exit(p);
+    if ((a->status = enter(p)) != ST_OK)
+        return;
+    for (i = 0; i < 6; i++)
+        a->regs[i] = phy_rd(p, regs[i]);
+    for (i = 0; i < 12; i++)
+        table_rd(p, table[i], &a->table[i]);
+    leave(p);
 }
 
 static void gain_read(u32 wlc, u32 key, struct gain_rep *a)
@@ -655,8 +627,8 @@ static __attribute__((noinline)) int fpv_commands(u32 wlc, int cmd, u8 *arg, u32
     union {
         struct { struct cap_req q; struct cap_rep a; } c;
         struct { struct read_req q; struct read_rep a; } r;
-        struct { struct time_req q; struct time_rep a; } t;
         struct { u32 key; struct gain_rep a; } g;
+        struct { u32 key; struct filt_rep a; } f;
     } m;
 
     if (cmd == FPV_CMD_MAGIC) {
@@ -691,13 +663,13 @@ static __attribute__((noinline)) int fpv_commands(u32 wlc, int cmd, u8 *arg, u32
             read_samples(wlc, &m.r.q, &m.r.a, arg + sizeof(m.r.a));
         copy(arg, (u8 *)&m.r.a, sizeof(m.r.a));
         break;
-    case FPV_CMD_TIMING:
-        if (len < sizeof(m.t.a))
+    case FPV_CMD_FILTER:
+        if (len < sizeof(m.f.a))
             return BCME_BUFTOOSHORT;
-        copy((u8 *)&m.t.q, arg, sizeof(m.t.q));
-        m.t.a.key = FPV_KEY;
-        timing(wlc, &m.t.q, &m.t.a);
-        copy(arg, (u8 *)&m.t.a, sizeof(m.t.a));
+        copy((u8 *)&m.f.key, arg, 4);
+        m.f.a.key = FPV_KEY;
+        filter_read(wlc, m.f.key, &m.f.a);
+        copy(arg, (u8 *)&m.f.a, sizeof(m.f.a));
         break;
     default:
         if (len < sizeof(m.g.a))
@@ -1381,7 +1353,7 @@ static __attribute__((noinline)) int dma_cmd(u32 wlc, u8 *arg, u32 len)
 
 _Static_assert(sizeof(struct cap_req) == 40 && sizeof(struct cap_rep) == 204, "layout");
 _Static_assert(sizeof(struct grab_req) == 56 && sizeof(struct grab_rep) == 32, "layout");
-_Static_assert(sizeof(struct time_rep) == 72 && sizeof(struct gain_rep) == 52, "layout");
+_Static_assert(sizeof(struct filt_rep) == 44 && sizeof(struct gain_rep) == 52, "layout");
 
 __attribute__((section(".text.entry"), used))
 int fpv_ioctl(void *wlc, int cmd, u8 *arg, int len, void *wlcif)

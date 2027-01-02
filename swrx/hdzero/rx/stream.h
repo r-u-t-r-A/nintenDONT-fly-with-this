@@ -16,7 +16,7 @@ namespace rx {
 
 constexpr int FRAME_BYTES = 128, FRAME_SAMPLES = 30, RING_FRAMES = 32768;
 
-// Frames -> I and Q as floats, +-1 = full scale (2048). The first word of each frame arrives with bits 8-11 of Q
+// Frames -> I and Q as they were sampled, 12 bits. The first word of each frame arrives with bits 8-11 of Q
 // zeroed; it is restored here, and only here, by hdz_restore.h: an interpolation from the 14 words on either side
 // chooses among the 8 values the rest leaves. Its taps depend on the sample rate and the channel, so they are fitted
 // to the stream itself: word 15 of a frame has the same 28 neighbours inside the frame and arrives whole. Until
@@ -24,8 +24,8 @@ constexpr int FRAME_BYTES = 128, FRAME_SAMPLES = 30, RING_FRAMES = 32768;
 class Unpacker {
  public:
   explicit Unpacker(double rate);
-  // Words that are no 12-bit samples (never written, or a mark of ours) become 0. Returns how many. frames: changed.
-  size_t run(uint8_t *frames, size_t n, float *re, float *im);
+  // Words that are no 12-bit samples (never written, or a mark of ours) become 0. Returns how many.
+  size_t run(const uint8_t *frames, size_t n, int16_t *re, int16_t *im);
   void lost() { prev_.fill(0); }                 // the next frame does not follow the last one
   double level() const { return level_; }        // rms of Q in 12-bit units, over the last 1024 looked at
   double wrong() const { return wrong_; }        // share of first words restored wrongly: word 15 damaged and restored
@@ -33,15 +33,20 @@ class Unpacker {
   int fits() const { return fits_; }
   bool fit = true;                               // false: only the tables
  private:
-  void learn(const int16_t *f);
+  void learn(const int16_t *q);                  // a frame's Q
   void solve();
-  std::array<int16_t, 64> prev_{};
-  int16_t taps_[14];
+  static constexpr int BACK = 16;                // words of the frame before that are kept (14 are read)
+  std::array<int16_t, BACK> prev_{};             // its last Q
+  alignas(16) int16_t taps_[16] = {};            // 14, and two that stay 0
   double a_[14][14] = {}, b_[14] = {};
   uint64_t n_ = 0;
   int eq_ = 0, bad_ = 0, seen_ = 0, fits_ = 0;
   double sq_ = 0, level_ = 0, wrong_ = 0;
 };
+
+// The mean of n samples of the 12 bits; and the mean taken off them, in the units that the resampler wants (rate.h UNIT)
+float mean(const int16_t *x, size_t n);
+void centre(int16_t *x, size_t n, float mean);
 
 // The recorder stopped and went on: `lost` input samples (a fraction is fine) are missing before sample `at`
 // (counted from the start of the stream, in samples that did arrive). Negative: known to be there, length not.
@@ -49,7 +54,15 @@ class Unpacker {
 // 0: not known.
 // loose: how uncertain `lost` is against other gaps; what several close ones are measured to be off together is shared
 // out by it.
-struct Gap { uint64_t at; double lost; int bad = 0; float loose = 1; };
+// us, had, idle: what `lost` was worked out from: the chip's time from the start before to this one, and the samples it
+// recorded and those it left out meanwhile. us < 0: not known, `lost` stands. The rate the chip gives is up to 0.05 %
+// off, another way on every channel: 40 samples and more in the 3 ms between two restarts. So whoever knows the rate
+// better works it out again (at_rate).
+struct Gap {
+  uint64_t at; double lost; int bad = 0; float loose = 1;
+  double us = -1, had = 0, idle = 0;
+  void at_rate(double rate);
+};
 
 // One start of the recorder as the firmware notes it: its number in the recording, the first new sample, the sample it
 // had stopped at before, the chip's timer.
@@ -120,6 +133,9 @@ struct Recording {
   std::vector<Gap> gaps() const;
 };
 Recording read_e40(const std::string &json);
+// What Ring::save wrote: the gaps, from PATH.txt
+struct RingFile { double rate = 0; std::vector<Gap> gaps; };
+RingFile read_ring(const std::string &txt);
 std::shared_ptr<const uint8_t> map_file(const std::string &path, size_t &size);
 
 // A ring in ordinary memory, one writer, one reader, no locks (the writer runs at real-time priority). The writer
@@ -133,6 +149,9 @@ struct Ring {
   std::atomic<bool> end{false};
   bool gap(Gap g);                     // false: no room (the reader is stuck); it is lost
   bool take_gap(uint64_t upto, Gap &g);
+  // The newest `n` frames (fewer, if the writer could run over them) to PATH.ring, and their gaps to PATH.txt, for read_ring.
+  // While the writer goes on: how many frames were written, 0 if it failed
+  uint64_t save(const std::string &path, double rate, uint64_t n) const;
  private:
   static constexpr size_t GAPS = 4096;
   Gap gaps_[GAPS] = {};

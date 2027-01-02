@@ -160,7 +160,7 @@ on failure, because the driver drops reply data otherwise. Only a too-short buff
 | `0x710`-`0x712` | as before, no key | as before; `0x712` now refuses to run without a core clock |
 | `0x713` capture | start, count (u32); timeout in 10 us steps, core, 0x19F, 0x467, 0x474, 0x178, flags (u16); 14 gain bytes | 204 bytes: start/stop/current pointers, cycles, d11 microsecond timer before and after, hash, gains, and 24 registers and counters before, armed and after |
 | `0x714` read | start, count (up to 1024), burst 0/1 (u32) | 16-byte header, then the words |
-| `0x715` timing | start (u32) | cycles and microseconds for 4,096 words read four ways, mismatches, changes between neighbours |
+| `0x715` timing (phase 8 since 2027-01-02: the receive filter, [note 14](14-hdzero-filter.md)) | start (u32) | cycles and microseconds for 4,096 words read four ways, mismatches, changes between neighbours |
 | `0x716` gain read | key only | initial gains, totals, override registers |
 
 - Limits: start + count up to 20,480 words, timeout 1 to 10,000 (100 ms), core 0 or 1. Core bits are added to 0x19F by the firmware.

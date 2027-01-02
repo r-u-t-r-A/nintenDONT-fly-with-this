@@ -53,7 +53,7 @@ class Chip:
         """p: n, step, shift, timeout: what op 17 takes."""
         self.R = self.R + 1 & 255; a = self.a; g = a.gains
         q = struct.pack('<8I', self.key, op, total, self.d.bus, hint, self.R | rnd | (0 if cfg is None else 1 << 24 | cfg << 16), 0, FLOOR)
-        q += struct.pack('<3I7H14sI', self.key, 0, 0, p.get('timeout', 400), a.ant, 0x40, 1, 0, 0, 2 if g else 1, bytes(g or b''), 0)
+        q += struct.pack('<3I7H14sI', self.key, 0, 0, p.get('timeout', 400), a.ant | (0x200 | int(a.width[0]) | int(a.width[1]) << 3 | int(a.width[2]) << 6) << 4 if a.width else a.ant, 0x40, 1, 0, 0, 2 if g else 1, bytes(g or b''), 0)
         q += struct.pack('<HBBI4B', p.get('n', 0), p.get('step', 3), p.get('shift', 4), 0, 1, 0, 4, a.limit) + struct.pack('<I', len(runs)) + b''.join(struct.pack('<2I', *r) for r in runs)
         r = self.d.io(0x719, q.ljust(140, b'\0'), 256); x = struct.unpack_from('<27I', r)
         if x[0] != self.key: raise Stuck('no answer of ours')
@@ -280,11 +280,12 @@ def one(c, a, total, path):
 def main(argv=None, dev=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); A = p.add_argument
     A('--limit', type=int, default=78, help='rate = 40 x 1.5025 x 32 / limit MS/s (default 78: 24.66)'); A('--ms', type=float, default=1000); A('--frames', type=int, default=0, help='instead of --ms'); A('--n', type=int, default=1, help='streams, one after the other')
-    A('--ant', type=int, default=1, choices=(0, 1)); A('--gains', default='', help='7 or 14 numbers; without: as the firmware has them'); A('--mhz', type=int, default=5658); A('--ppm', type=float, default=520, help='how much faster the chip samples than it says (520 measured at 5658)')
+    A('--ant', type=int, default=1, choices=(0, 1)); A('--width', default='', help='the receive filter, 110 as for 40 MHz (notes/14), which the receiver uses; without: as the firmware has it'); A('--gains', default='', help='7 or 14 numbers; without: as the firmware has them'); A('--mhz', type=int, default=5658); A('--ppm', type=float, default=520, help='how much faster the chip samples than it says (520 measured at 5658)')
     A('--batch', type=int, default=8); A('--no-overlap', action='store_true', help='do not make a frame while the recorder is looked after'); A('--window', type=int, default=350, help='320-500: words before the end of a run from which on the recorder is waited for; it decides how much a start loses. The recorder is stopped within 8 x (this - 225) words of the frames being made'); A('--threshold', type=int, default=30, help='words a us above which the rate was not taken')
     A('--limit-ms', type=int, default=0, help='the firmware ends by itself then; default: what it needs + 100'); A('--stop-ms', type=float, default=0, help='set the stop flag after so long'); A('--sleep-at', type=float, default=0, help='test: the reader sleeps, from this ms on'); A('--sleep-ms', type=float, default=60)
     A('--out', default='/dev/shm/e40'); A('--if', dest='ifname', default='wlp1s0'); A('--settle', type=float, default=2.2)
     a = p.parse_args(argv)
+    if a.width and (len(a.width) != 3 or set(a.width) - set('01234567')): p.error('--width: three digits 0-7')
     a.gains = [int(v) for v in a.gains.split(',')] if a.gains else None
     if a.gains and len(a.gains) == 7: a.gains *= 2
     if a.gains and len(a.gains) != 14: p.error('7 or 14 gains')

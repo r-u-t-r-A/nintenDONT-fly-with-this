@@ -14,6 +14,8 @@ struct FakeSpec {
   int moved_every = 0;            // ... the frames lie elsewhere
   int dead_at = 0;                // at this recording the driver times out
   double pause_ms = 15;           // what a command takes besides recording
+  bool filter = true;             // it knows the wider receive filter; false: an older image, which refuses the request for it
+  bool cached = true;             // the kernel module offers the memory by way of the cache
   double late_us = 300;           // the count of frames runs ahead of their arrival by up to this
   uint32_t seed = 7;
 };
@@ -28,6 +30,7 @@ class FakeDev : public Dev {
   std::vector<std::string> faults;
   std::vector<double> lost;       // samples, at every restart; -1: a recording begins
   bool held = false;
+  int width = -1;                 // the filter asked for last, 9 bits; -1: none
   int asked_after_death = 0;
  private:
   uint32_t phys(uint64_t v) const { v %= buf_.size() * 128; return 0x5000 + 128 * uint32_t(buf_[v / 128]) + uint32_t(v % 128); }

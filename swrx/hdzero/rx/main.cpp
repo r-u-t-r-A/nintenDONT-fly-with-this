@@ -20,13 +20,14 @@
 #include "fake.h"
 #include "receiver.h"
 #include "synth.h"
+#include "osd.h"
 
 using namespace rx;
 
 namespace {
 
 const char *USAGE = R"(hdzrx decode FILE [options]          a recording -> pictures: OUT.frames of e40.py (with OUT.json beside it), or a
-                                     dump of the host buffer by e32.py (FILE.bin, FILE.txt)
+                                     dump of the host buffer by e32.py (FILE.bin, FILE.txt), or what the app wrote with SWRX_HDDUMP (.ring)
 hdzrx live [chip options] [options]  the Switch's chip, op 17, until Ctrl-C or --seconds. As root, firmware with op 17
                                      loaded, NetworkManager off the chip, swrx stopped. Receives only
 hdzrx memtest DEVICE                 how fast the 4 MB host buffer (/dev/swdma) can be copied out (reads only)
@@ -38,12 +39,14 @@ hdzrx ring [synth options] [options] the same through a ring in real time
 hdzrx fake [synth, chip, fake options] [options]   the whole of `live` against a stand-in for the chip, in real time
 
 options  --rate MS/s (decode of .bin, check: 24.8; else from the chip)  --exact (do not measure the rate)  --follow PPM (15)
-         --taps N (8)  --interpolate  --cut X  --beta X  --no-align  --gap-add SAMPLES  --gap-dirty SAMPLES (16)
-         --no-fit (first words by the tables only)  --strips ROWS  --one-thread  --repeat N
+         --taps N (8)  --cut X  --beta X  --no-align  --gap-add SAMPLES  --gap-dirty SAMPLES (16)
+         --no-fit (first words by the tables only)  --strips ROWS  --no-hide  --mark-us US (4: longer gaps count as lost)  --one-thread  --repeat N
          --ppm PREFIX (pictures to files)  --raw (RGBX pictures, 960 x 720, to stdout; the reports go to stderr)
+         --osd FONT.bmp (the flight controller's OSD drawn into the pictures: ../ui/osd-font.bmp; and its last state as text)
          .bin only: --gaps FILE.txt  --gap-us US (1.7: where the chip's times agree within 2.6)  --skip FRAMES (2)
 chip     --if wlp1s0  --mhz 5658  --ant 1  --gains 7 or 14 numbers  --limit N (76: 24.8 MS/s at 5658)  --ms MS a recording (1000)
          --window 350  --batch 8  --no-overlap  --threshold 30  --chip-ppm 520  --seconds S
+         --save PATH (the last 0.95 s as PATH.ring and .txt, 100 MB; for decode)
 synth    --rate  --off PPM  --frames N  --snr DB  --carrier HZ  --level LSB  --droop DB  --echo X  --gap-every SAMPLES
          --gap-us US  --gap-jitter US  --gap-told US  --lead SYMBOLS  --seed N
          --pair SAMPLES (a second restart after each)  --gap-stall SAMPLES  --stall-us US (the recorder rests now and then)
@@ -61,7 +64,7 @@ struct Args {
 };
 
 Args parse(int n, char **a) {
-  static const char *flags[] = {"interpolate", "exact", "no-align", "one-thread", "raw", "no-fit", "no-overlap", "whole"};
+  static const char *flags[] = {"exact", "no-align", "one-thread", "raw", "no-fit", "no-overlap", "whole", "no-hide"};
   Args r;
   if (n > 1) r.mode = a[1];
   for (int i = 2; i < n; i++) {
@@ -78,8 +81,9 @@ Args parse(int n, char **a) {
 Options options(const Args &a) {
   Options o;
   o.rate = a.num("rate", 24.8) * 1e6, o.measure_rate = !a.has("exact"), o.follow_ppm = a.num("follow", 15);
-  o.filter.taps = int(a.num("taps", o.filter.taps)), o.filter.cut = a.num("cut", o.filter.cut), o.filter.beta = a.num("beta", o.filter.beta), o.filter.interpolate = a.has("interpolate");
+  o.filter.taps = int(a.num("taps", o.filter.taps)), o.filter.cut = a.num("cut", o.filter.cut), o.filter.beta = a.num("beta", o.filter.beta);
   o.gap_add = a.num("gap-add", 0), o.gap_dirty = int(a.num("gap-dirty", o.gap_dirty)), o.align = !a.has("no-align"), o.strips = int(a.num("strips", 0)), o.threads = !a.has("one-thread"), o.fit_first = !a.has("no-fit");
+  o.hide = !a.has("no-hide"), o.mark_us = a.num("mark-us", o.mark_us);
   return o;
 }
 
@@ -110,11 +114,11 @@ Starts read_starts(const std::string &p) {
   return s;
 }
 
-void write_ppm(const std::string &p, const uint8_t *rgbx) {
+void write_ppm(const std::string &p, const uint8_t *rgbx, const hdz::Mode &m) {
   std::ofstream f(p, std::ios::binary);
-  f << "P6\n" << hdz::W << " " << hdz::H << "\n255\n";
-  std::vector<char> b(size_t(hdz::W) * hdz::H * 3);
-  for (size_t i = 0; i < size_t(hdz::W) * hdz::H; i++) for (size_t c = 0; c < 3; c++) b[3 * i + c] = char(rgbx[4 * i + c]);
+  f << "P6\n" << m.w << " " << m.h << "\n255\n";
+  std::vector<char> b(size_t(m.w) * size_t(m.h) * 3);
+  for (size_t i = 0; i < size_t(m.w) * size_t(m.h); i++) for (size_t c = 0; c < 3; c++) b[3 * i + c] = char(rgbx[4 * i + c]);
   f.write(b.data(), long(b.size()));
 }
 
@@ -125,6 +129,7 @@ void report(const Stats &s, double wall, bool all) {
   fprintf(info, "signal %.1f ms, rate %.6f MS/s (%llu corrections), %s, carrier %+.0f Hz, clock %+.1f ppm, evm %.1f dB, snr %.1f dB, pictures %llu, frames %llu, dropped %llu, blocks dropped %llu, frames overrun %llu, not samples %llu, rms of Q %.0f, first words wrong %.2f %% (est.), wall %.1f ms\n",
          sec * 1e3, s.rate / 1e6, (unsigned long long)s.rate_steps, s.st.locked ? "locked" : "NO LOCK", s.st.carrier_hz, s.st.clock_ppm, s.st.evm_db, double(s.st.ant_snr_db[0]), (unsigned long long)s.pictures,
          (unsigned long long)s.st.frames, (unsigned long long)s.st.dropped, (unsigned long long)s.dropped_blocks, (unsigned long long)s.skipped_frames, (unsigned long long)s.dirt, s.level, s.first_wrong * 100, wall * 1e3);
+  if (s.judged) fprintf(info, "mode %s, blocks received badly %.3f %%\n", s.st.mode->name, 100 * double(s.bad) / double(s.judged));
   if (!s.gaps.empty()) {
     double m = 0, q = 0, lo = 1e9, hi = -1e9;
     for (auto [t, u] : s.gaps) m += u - t, q += (u - t) * (u - t), lo = std::min(lo, u - t), hi = std::max(hi, u - t);
@@ -140,16 +145,17 @@ void report(const Stats &s, double wall, bool all) {
 }
 
 // Received pictures against the sent ones: the best match of each, in order
+constexpr size_t STREAM = hdz::k720p60.stream(), ROW = hdz::k720p60.row_cells();
 struct Judge {
   const Synth &syn;
   size_t next = 0, pictures = 0, unknown = 0, errors = 0, cells = 0, edge_err = 0, edge_n = 0, worst = 0, exact = 0;
   std::vector<int> got;
   std::vector<uint8_t> whole;
-  explicit Judge(const Synth &s) : syn(s), got(s.cells.size()), whole(hdz::STREAM) {}
+  explicit Judge(const Synth &s) : syn(s), got(s.cells.size()), whole(STREAM) {}
   void operator()(const uint8_t *c, size_t n, int r0, int r1) {
-    for (size_t i = size_t(r0) * hdz::UNITS * hdz::UNIT; i < std::min(n, size_t(r1) * hdz::UNITS * hdz::UNIT); i++) whole[i] = c[i];
-    if (r1 != hdz::ROWS) return;
-    c = whole.data(), pictures++;
+    for (size_t i = 0, o = size_t(r0) * ROW; i < std::min(n, size_t(r1 - r0) * ROW); i++) whole[o + i] = c[i];
+    if (r1 != hdz::k720p60.rows) return;
+    c = whole.data(), n = STREAM, pictures++;
     for (size_t f = next; f < syn.cells.size(); f++) {
       size_t e = 0;
       for (size_t i = 0; i < n; i += 97) e += (c[i] & 15) != syn.cells[f][i];
@@ -160,6 +166,11 @@ struct Judge {
         bad += b, edge_err += b && edge, edge_n += edge;
       }
       if (getenv("DBG") && bad > n / 10) { printf("  bad %zu:", f); for (size_t k = 0; k < 20; k++) { size_t e = 0, m = 0; for (size_t i = n * k / 20; i < n * (k + 1) / 20; i++) e += (c[i] & 15) != syn.cells[f][i], m++; printf(" %.2f", double(e) / double(m)); } printf("\n"); }
+      if (const char *w = getenv("WHERE"); w && pictures == size_t(atoi(w))) for (size_t i = 0, sy = 0; i < n; sy++) {   // share of wrong cells, a symbol a number
+        size_t e = 0, m = 0;
+        do e += (c[i] & 15) != syn.cells[f][i], m++, i++; while (i < n && syn.carrier[f][i] < syn.carrier[f][i - 1]);
+        printf("%s%3.0f", sy % 40 ? " " : "\n", 100 * double(e) / double(m));
+      }
       errors += bad, cells += n, worst = std::max(worst, bad), exact += !bad, got[f]++, next = f + 1;
       return;
     }
@@ -170,7 +181,7 @@ struct Judge {
     size_t seen = 0;
     for (int g : got) seen += g > 0;
     printf("frames sent %zu, received %zu (%zu without an error), not one of the sent %zu; cells wrong %.2e, |carrier| > 420 %.2e, worst picture %.2e\n", syn.cells.size(), seen, exact, unknown,
-           cells ? double(errors) / double(cells) : 1.0, edge_n ? double(edge_err) / double(edge_n) : 1.0, double(worst) / double(hdz::STREAM));
+           cells ? double(errors) / double(cells) : 1.0, edge_n ? double(edge_err) / double(edge_n) : 1.0, double(worst) / double(STREAM));
   }
 };
 
@@ -190,6 +201,13 @@ std::unique_ptr<FileSource> open_dump(const Args &a, Options &o) {
     const size_t n = std::min(size / FRAME_BYTES, 2 + size_t(r.samples) / FRAME_SAMPLES);
     fprintf(info, "%s: %.1f ms at %.4f MS/s, %zu starts, %zu stretches lost when it was made\n", base.c_str(), r.samples / o.rate * 1e3, o.rate / 1e6, r.starts.size(), r.lost.size());
     return std::make_unique<FileSource>(std::move(d), n, r.gaps(), 2, r.lost);
+  }
+  if (ends(a.file, ".ring")) {
+    const RingFile r = read_ring(a.file.substr(0, a.file.rfind('.')) + ".txt");
+    auto d = map_file(a.file, size);
+    if (r.rate > 0 && !a.has("rate")) o.rate = r.rate;
+    fprintf(info, "%s: %.1f ms at %.4f MS/s, %zu gaps\n", a.file.c_str(), double(size) / FRAME_BYTES * FRAME_SAMPLES / o.rate * 1e3, o.rate / 1e6, r.gaps.size());
+    return std::make_unique<FileSource>(std::move(d), size / FRAME_BYTES, r.gaps, 0, FileSource::Holes{});
   }
   auto d = map_file(a.file, size);
   const int skip = int(a.num("skip", 2));
@@ -212,27 +230,39 @@ struct Out {
   const Args &a;
   int n = 0, rows = 0;
   std::vector<uint8_t> last = {};
-  void operator()(const uint8_t *p, int r0, int r1) {
+  const hdz::Mode *mode = nullptr;
+  void operator()(const uint8_t *p, const hdz::Mode &m, int r0, int r1) {
+    const size_t line = size_t(m.w) * 4;
     rows += r1 - r0;
     if (a.has("ppm")) {
-      if (last.empty()) last.assign(size_t(hdz::W) * hdz::H * 4, 0);
-      std::copy(p + size_t(r0) * 8 * hdz::W * 4, p + size_t(r1) * 8 * hdz::W * 4, last.begin() + long(r0) * 8 * hdz::W * 4);
-      if (r1 == hdz::ROWS) write_ppm(a.str("ppm") + std::to_string(n++) + ".ppm", last.data()), last.clear();
+      if (last.empty() || mode != &m) mode = &m, last.assign(line * size_t(m.h), 0);
+      std::copy(p + size_t(r0) * 8 * line, p + size_t(r1) * 8 * line, last.begin() + long(size_t(r0) * 8 * line));
+      if (r1 == m.rows) write_ppm(a.str("ppm") + std::to_string(n++) + ".ppm", last.data(), m), last.clear();
     }
-    if (a.has("raw") && r1 == hdz::ROWS) fwrite(p, 4, size_t(hdz::W) * hdz::H, stdout), fflush(stdout);
+    if (a.has("raw") && r1 == m.rows) fwrite(p, 4, size_t(m.w) * size_t(m.h), stdout), fflush(stdout);
   }
-  void end() { if (!last.empty()) write_ppm(a.str("ppm") + std::to_string(n++) + "-part.ppm", last.data()); }
+  void end() { if (!last.empty()) write_ppm(a.str("ppm") + std::to_string(n++) + "-part.ppm", last.data(), *mode); }
 };
+
+// The OSD as text: what is no letter as #
+void print_osd(const hdz::Osd &q) {
+  fprintf(info, "OSD %d x %d, %llu packets, %llu damaged\n", q.cols, q.rows, (unsigned long long)q.packets, (unsigned long long)q.bad);
+  for (int r = 0; r < q.rows; r++) { std::string s; for (int c = 0; c < q.cols; c++) { const int v = q.cell[r][c]; s += !v ? ' ' : v >= 32 && v < 127 ? char(v) : '#'; } if (s.find_first_not_of(' ') != s.npos) fprintf(info, "%2d |%s|\n", r, s.c_str()); }
+}
 
 int decode(const Args &a) {
   Options o = options(a);
+  OsdPainter painter;
+  hdz::Osd osd;
+  if (a.has("osd")) { if (!painter.load(a.str("osd"))) throw std::runtime_error("not a font: " + a.str("osd")); o.osd = [&](uint8_t *p, const hdz::Mode &m, const hdz::Osd &q) { osd = q, painter.draw(q, p, m.w, m.h); }; }
   auto src = open_dump(a, o);
   Out out{a};
   const double t = wall();
-  const Stats s = receive(*src, o, [&](const uint8_t *p, int r0, int r1, const uint8_t *, size_t) { out(p, r0, r1); });
+  const Stats s = receive(*src, o, [&](const uint8_t *p, const hdz::Mode &m, int r0, int r1, const uint8_t *, size_t) { out(p, m, r0, r1); });
   out.end();
   report(s, wall() - t, false);
-  fprintf(info, "picture rows given out: %d of 90 a picture\n", out.rows);
+  fprintf(info, "picture rows given out: %d\n", out.rows);
+  if (a.has("osd")) print_osd(osd);
   return 0;
 }
 
@@ -246,7 +276,7 @@ int check(const Args &a) {
   auto keep = std::make_shared<std::vector<uint8_t>>(syn.data);
   FileSource src(std::shared_ptr<const uint8_t>(keep, keep->data()), size_t(all), syn.gaps, 0, holes);
   const double t = wall();
-  const Stats s = receive(src, options(a), [&](const uint8_t *, int r0, int r1, const uint8_t *c, size_t n) { j(c, n, r0, r1); });
+  const Stats s = receive(src, options(a), [&](const uint8_t *, const hdz::Mode &, int r0, int r1, const uint8_t *c, size_t n) { j(c, n, r0, r1); });
   report(s, wall() - t, false);
   printf("true rate %.6f, measured %+.2f ppm off it\n", syn.true_rate / 1e6, (s.rate / syn.true_rate - 1) * 1e6);
   if (!s.gaps.empty() && s.gaps.size() == syn.lost.size()) {
@@ -273,7 +303,7 @@ int bench(const Args &a) {
       if (a.file.empty()) src = std::make_unique<FileSource>(syn.data, syn.gaps);
       else src = open_dump(a, o);
       const double t = wall();
-      const Stats s = receive(*src, o, [](const uint8_t *, int, int, const uint8_t *, size_t) {});
+      const Stats s = receive(*src, o, [](const uint8_t *, const hdz::Mode &, int, int, const uint8_t *, size_t) {});
       const double w = wall() - t, c = threads ? s.th_unpack + s.th_input + s.th_sync + s.th_equalize + s.th_blocks[0] + s.th_blocks[1] : s.copy + s.unpack + s.resample + s.sync + s.equalize + s.blocks;
       if (c < bt) bt = c, best = s, bw = w;
     }
@@ -308,7 +338,7 @@ int ring(const Args &a) {
   const double stall = a.num("stall-ms", 0);
   int n = 0;
   const double t = wall();
-  const Stats s = receive(src, o, [&](const uint8_t *, int r0, int r1, const uint8_t *c, size_t k) {
+  const Stats s = receive(src, o, [&](const uint8_t *, const hdz::Mode &, int r0, int r1, const uint8_t *c, size_t k) {
     j(c, k, r0, r1);
     if (stall > 0 && ++n == 5) std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(stall));
   });
@@ -347,7 +377,7 @@ int run_live(const Args &a, Dev &dev, const PictureFn &picture, const std::funct
   o.wait = false;
   Chip chip(dev, chip_options(a));
   const auto stuck = [&](const std::exception &e) { fprintf(stderr, "STOP: %s. Ask nothing more of the chip and do NOT reload the driver: restart the Switch.\n", e.what()); return 3; };
-  Ring ring(1 << 17);                    // 0.16 s in ordinary memory: what the 41 ms of the chip's buffer cannot bridge
+  Ring ring(a.has("save") ? 1 << 20 : 1 << 17);                    // 0.16 s in ordinary memory: what the 41 ms of the chip's buffer cannot bridge
   int code = 0;
   try {
     chip.start();
@@ -376,6 +406,7 @@ int run_live(const Args &a, Dev &dev, const PictureFn &picture, const std::funct
   if (stats) *stats = s;
   report(s, wall() - t, true), chip_line();
   fprintf(info, "ring: deepest %llu of %u frames\n", (unsigned long long)src.deepest(), ring.frames);
+  if (const std::string p = a.str("save"); !p.empty()) fprintf(info, "%llu frames saved as %s.ring\n", (unsigned long long)ring.save(p, chip.rate(), 1u << 20), p.c_str());
   if (err) {
     try { std::rethrow_exception(err); }
     catch (const Stuck &e) { code = stuck(e); }
@@ -392,7 +423,7 @@ int live(const Args &a) {
   const auto dev = open_dev(chip_options(a).ifname);
   Out out{a};
   const double sec = a.num("seconds", 0), t = wall();
-  const int r = run_live(a, *dev, [&](const uint8_t *p, int r0, int r1, const uint8_t *, size_t) { out(p, r0, r1); if (a.has("raw") && ferror(stdout)) g_stop = true; }, [&] { return sec > 0 && wall() - t > sec; });
+  const int r = run_live(a, *dev, [&](const uint8_t *p, const hdz::Mode &m, int r0, int r1, const uint8_t *, size_t) { out(p, m, r0, r1); if (a.has("raw") && ferror(stdout)) g_stop = true; }, [&] { return sec > 0 && wall() - t > sec; });
   out.end();
   return r;
 }
@@ -417,7 +448,7 @@ int fake(const Args &given) {
   const double stall = a.num("stall-ms", 0);
   int n = 0;
   Stats st;
-  const int r = run_live(a, dev, [&](const uint8_t *, int r0, int r1, const uint8_t *q, size_t k) {
+  const int r = run_live(a, dev, [&](const uint8_t *, const hdz::Mode &, int r0, int r1, const uint8_t *q, size_t k) {
     j(q, k, r0, r1);
     if (stall > 0 && ++n == 20) std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(stall));
   }, [&] { return dev.left() < .03; }, &st);
@@ -438,15 +469,19 @@ int fake(const Args &given) {
 int memtest(const Args &a) {
   const int fd = open(a.file.c_str(), O_RDWR);
   const size_t size = size_t(RING_FRAMES) * FRAME_BYTES;
-  void *m = fd < 0 ? MAP_FAILED : mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
-  if (m == MAP_FAILED) throw std::runtime_error("cannot map " + a.file);
   std::vector<uint8_t> b(128 * FRAME_BYTES);
-  const double t = thread_cpu();
-  for (int r = 0; r < 8; r++)
-    for (size_t o = 0; o < size; o += b.size()) { std::memcpy(b.data(), static_cast<const uint8_t *>(m) + o, b.size()); __asm__ volatile("" ::: "memory"); }
-  const double s = thread_cpu() - t, mb = 8 * double(size) / 1e6;
-  printf("%.0f MB/s; a stream of 24.8 MS/s (105.8 MB/s) takes %.0f ms of CPU a second to copy\n", mb / s, 105.8 / (mb / s) * 1e3);
-  munmap(m, size), close(fd);
+  for (const bool cached : {false, true}) {      // the second one: through the cache, as chip.cpp reads it if kmod/swdma.c offers it
+    void *m = fd < 0 ? MAP_FAILED : mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, cached ? off_t(size) : 0);
+    if (m == MAP_FAILED && cached) { printf("through the cache: not offered by this module\n"); break; }
+    if (m == MAP_FAILED) throw std::runtime_error("cannot map " + a.file);
+    const double t = thread_cpu();
+    for (int r = 0; r < 8; r++)
+      for (size_t o = 0; o < size; o += b.size()) { const auto *p = static_cast<const uint8_t *>(m) + o; if (cached) Dev::refresh(p, b.size()); std::memcpy(b.data(), p, b.size()); __asm__ volatile("" ::: "memory"); }
+    const double s = thread_cpu() - t, mb = 8 * double(size) / 1e6;
+    printf("%s: %.0f MB/s; a stream of 24.8 MS/s (105.8 MB/s) takes %.0f ms of CPU a second to copy\n", cached ? "through the cache" : "directly", mb / s, 105.8 / (mb / s) * 1e3);
+    munmap(m, size);
+  }
+  close(fd);
   return 0;
 }
 

@@ -1,9 +1,13 @@
-// Mixer and resampler: 40 MS/s int16 I, Q -> 27 MS/s complex with the HDZero carrier at 0 Hz.
+// Mixer and resampler: 40 MS/s int16 I, Q -> the band's 27 (or 17) MS/s complex with the HDZero carrier at 0 Hz.
 #pragma once
-#include <complex>
 #include <cstddef>
 #include <cstdint>
-#include <vector>
+#include <memory>
+
+#include "arithmetic.h"
+#include "band.h"
+#include "lost_runs.h"
+#include "samples.h"
 
 namespace hdz {
 
@@ -12,44 +16,51 @@ namespace hdz {
 // values: float rounding grows by 6e-8 a step.
 void ramp(float *cr, float *ci, int n, double a, double b);
 
+// The corner of the adapter's DC filter (the 8812BU's DC canceller, a high pass of one pole at the samples' 0 Hz), which a
+// Resampler undoes: 28 kHz, MEASURED at 0 dB of gain with an RF probe (2026-12-18 and 19: an HDZero VTX on R5
+// beside the adapter, tuned 5805 MHz against 5800, the PSD's window in the one-pole fit): 27 to 30 kHz on both paths,
+// the same on the raw ADC samples as after the receive chain and at every RF width (the filter is in the analog chain).
+constexpr double kDcCornerHz = 28e3;
+
 class Resampler {
  public:
-  // offset_hz: where the carrier sits in the input; the output has it at 0 Hz.
-  explicit Resampler(double offset_hz);
-  // Take the input's offset out before the mixer: the mean of each whole BLOCK of inputs, as a running mean of the
-  // last 64, comes off the blocks after it. For two antennas (the 8812BU's path B has ~21 LSB, 12 dB over one
-  // carrier: on a channel tuned without a shift it fills the signal's empty centre). Call before the first process.
-  void remove_dc() { dc_ = true; }
-  // Shift by -offset_hz, scale by 1 / 32768, resample by 27 / 40. `out` must hold pairs * 27 / 40 + 2 values.
-  // State carries across calls: any chunking gives the same output. Returns the number of values written.
-  size_t process(const int16_t *iq, size_t pairs, std::complex<float> *out);
+  // offset_hz: where the carrier sits in the input; the output has it at 0 Hz, at the band's rate (msps(band)).
+  // dc_corner_hz: the corner of the DC filter the input came through, which is undone (the adapter's: kDcCornerHz); 0:
+  // none to undo (samples that never went through the adapter).
+  explicit Resampler(double offset_hz, Band band = Band::Wide, double dc_corner_hz = 0,
+                     Arithmetic arithmetic = default_arithmetic());
+  Arithmetic arithmetic() const { return arithmetic_; }
 
-  static constexpr int UP = 27, DOWN = 40, TAPS = 24;  // taps per polyphase branch
-
- private:
-  static constexpr int BLOCK = 4096;         // inputs per oscillator table; it is rebuilt at multiples of it
-  std::vector<float> h_;                     // UP x TAPS, branch-major, oldest input first
-  std::vector<float> re_, im_;               // mixed input: TAPS - 1 of history, then up to BLOCK new
-  int fill_ = TAPS - 1;                      // valid samples in re_ / im_
-  int64_t t_ = int64_t(UP) * (TAPS - 1);     // next output: UP x (index of its newest input) + its phase
-  std::vector<float> osc_r_, osc_i_;         // mixer: exp(2 pi i cycles_per_sample n) for the inputs of this BLOCK
-  double cycles_per_sample_;
-  uint64_t n_ = 0;                           // input samples so far
-  bool dc_ = false;
-  int32_t sum_i_ = 0, sum_q_ = 0;            // remove_dc: this BLOCK's inputs so far (4096 x 32768 fits)
-  double mean_i_ = 0, mean_q_ = 0;           // what comes off now
-  int dc_blocks_ = 0;
-};
-
-// Two-antenna input (the 8812BU's path A and path B): B delayed to line up with A.
-class AntennaPrep {
- public:
-  static constexpr int SKEW = 6;  // samples B leads A at 40 MS/s (wifi-sdr FINDINGS: 5.9)
-  // In place, int16 I, Q pairs of antenna B. State carries across calls: any chunking gives the same output.
-  void process(int16_t *b, size_t pairs);
+  // The input is taken a BLOCK at a time: LANES groups of DOWN inputs, each group's outputs worked out beside the others'
+  // in a lane of its own (resample.cpp). What is short of a BLOCK waits for the next call's.
+  static constexpr int DOWN = 40, TAPS = 24;  // the input's rate, MS/s; taps per output
+  static constexpr int LANES = 8, BLOCK = LANES * DOWN;
+  // Take the input's own offset out, shift by -offset_hz, resample: `out` is made as long as what comes of `pairs` more
+  // inputs. State carries across calls: any chunking gives the same output.
+  // The offset is the adapter's (its LO leak: about 10 LSB on path A and 6 on path B in the phone's recordings), at
+  // the samples' centre: on the signal's data carriers on six of the eight R channels, in its empty centre, where the
+  // front end reads the noise, on the other two (fpvDROID's: docs/development.md, HDZero, "The adapter's offset").
+  // What comes off a BLOCK is the mean of those before it, a running mean over 6.6 ms of them.
+  // lost: these inputs are placeholders for lost ones (frontend.h). Returns where they come out, for the front end: from
+  // which of `out` on, and how many, those still to come among them. None of inputs that are not lost.
+  LostSpan process(const int16_t *iq, size_t pairs, Samples &out, bool lost = false);
 
  private:
-  int16_t held_[2 * SKEW] = {};  // B's last SKEW pairs, still to come out
+  size_t waiting() const { return (held_n_ * up_ + DOWN - 1) / DOWN; }  // outputs still to come of the inputs held
+  struct Work {  // one arithmetic's and one band's (resample.cpp Lanes)
+    virtual ~Work() = default;
+    // the next BLOCK of inputs -> LANES x up_ outputs
+    // (lost: placeholders among them)
+    virtual void block(const int16_t *iq, bool lost, uint16_t *re, uint16_t *im) = 0;
+  };
+  template <class N, int UP> struct Lanes;
+
+  const size_t up_;                  // the output's rate, MS/s
+  const Arithmetic arithmetic_;
+  const std::unique_ptr<Work> work_;
+  alignas(16) int16_t held_[2 * BLOCK];  // the inputs of the BLOCK under way
+  size_t held_n_ = 0;
+  bool held_lost_ = false;  // placeholders among them
 };
 
 }  // namespace hdz

@@ -22,7 +22,7 @@ Measured on one first-generation Switch, with a 25 mW NTSC transmitter in the sa
 
 And what you should know before you get excited:
 
-- **HDZero** (720p60) works too, as an experiment: switch **Video system** in the menu. In one room 51–54 of 60 pictures a second were decoded and about 40 reached the screen, with streaks and many wrong blocks. Its delay from camera to screen has not been measured.
+- **HDZero** (720p60) works too, as an experiment: switch **Video system** in the menu. In one room 59 to 60 of 60 pictures a second are decoded, on four Raceband channels so far, with some speckles left. The flight controller's OSD (Betaflight, MSP) is shown in the picture. Its delay from camera to screen has not been measured.
 - Analog is **NTSC only** for now. PAL cameras fall back to an old, slow path that has never been tested with a real one.
 - It has run for minutes at a time, not for hours. Range has only been tried casually.
 - It has only ever run on one console. Other models probably have the same chip family, but nobody has checked.

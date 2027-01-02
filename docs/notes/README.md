@@ -19,5 +19,6 @@ These notes were written while the thing was being worked out, over two long day
 | [11](11-faster-and-raceband-results.md) | **The main log**: from 3 pictures a second to every line. Long, in order of time |
 | [12a](12a-dma-arm.md), [12b](12b-dma-microcode.md), [12c](12c-dma-prior-art.md), [12d](12d-dma-frame-body.md) | Four looks at the DMA question, before it worked |
 | [13](13-hdzero-rate.md) | HDZero: which sample rate it needs, and which one the chip can deliver |
+| [14](14-hdzero-filter.md) | HDZero: the newer decoder, the holes at restarts, and the receive filter |
 
 Some things mentioned here aren't in the repository: recordings and pictures (they show somebody's home), downloaded reference sources (`refs/`), scratch files, and Broadcom's firmware. Most of the experiment scripts (`e10.py` and so on) have moved to `fw-patch/experiments/`.

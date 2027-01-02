@@ -2,6 +2,7 @@
 #pragma once
 #include <cstdint>
 #include <random>
+#include <string>
 #include <vector>
 
 #include "rate.h"
@@ -25,6 +26,7 @@ struct SynthSpec {
   double pair = 0;           // a second restart so many samples after each (the Switch: a run of 384)
   double stall_every = 0, stall_us = 150;   // the recorder rests, samples between; told by a timer of 1 us
   uint32_t seed = 1;
+  std::vector<std::string> osd;   // the flight controller's screen, 18 lines of up to 50 characters, sent as the transmitter does; none: noise there
   bool damage = true;        // bits 8-11 of Q of each frame's first word zeroed
 };
 

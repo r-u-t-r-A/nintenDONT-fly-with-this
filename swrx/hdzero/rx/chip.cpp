@@ -1,5 +1,9 @@
 #include "chip.h"
 
+#include <vector>
+#include <string>
+#include <cstdlib>
+#include <sstream>
 #include <fcntl.h>
 #include <linux/netlink.h>
 #include <net/if.h>
@@ -30,6 +34,7 @@ constexpr uint64_t NB = RING_FRAMES;
 constexpr uint32_t MARK = 0x5A17C0DE, MARK_WORD = 20;   // as e40.py and swrx: in every 64th frame, gone once the frame is there
 constexpr uint32_t FLOOR = 0x5000 + 128 * 104;
 constexpr uint32_t CHUNK = 256;                         // frames copied in one go
+constexpr double POLL = .001;                           // s between two looks for new frames: the memory holds 39 ms of them, the list of starts 25
 constexpr int MAP_FRAMES = 60 * 125 + 7 + 35;           // words a 128-frame command moves the buffers on
 uint32_t W(int b) { return 0x5000 + 128 * uint32_t(b); }
 double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -82,9 +87,16 @@ class RealDev : public Dev {
     if (f < 0 || read(f, t, sizeof t - 1) <= 0) throw std::runtime_error("no /dev/swdma: is the kernel module loaded, are you root?");
     bus = uint32_t(std::strtoul(t, nullptr, 16));
     void *m = mmap(nullptr, NB * FRAME_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, f, 0);
-    close(f);
+    if (m == MAP_FAILED) close(f);
     if (m == MAP_FAILED) throw std::runtime_error("cannot map /dev/swdma");
     mem = static_cast<uint8_t *>(m);
+    // behind it the same once more, by way of the cache (kmod/swdma.c; an older module refuses)
+    m = mmap(nullptr, NB * FRAME_BYTES, PROT_READ, MAP_SHARED, f, NB * FRAME_BYTES);
+    close(f);
+    if (m != MAP_FAILED) {
+      cached = static_cast<const uint8_t *>(m);
+      if (!same()) { fprintf(stderr, "chip: the quick way out of the buffer does not give what is in it: the slow one is used\n"); munmap(m, NB * FRAME_BYTES), cached = nullptr; }
+    } else fprintf(stderr, "chip: an older swdma module: reading the buffer costs more\n");
     const std::string p = "/sys/class/net/" + ifname + "/device/resource2";
     f = open(p.c_str(), O_RDWR | O_SYNC | O_CLOEXEC);
     m = f < 0 ? MAP_FAILED : mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, f, PAGE);
@@ -92,7 +104,7 @@ class RealDev : public Dev {
     if (m == MAP_FAILED) throw std::runtime_error("cannot map " + p);
     ram = static_cast<volatile uint32_t *>(m);
   }
-  ~RealDev() override { if (ram) munmap(const_cast<uint32_t *>(ram), 4096); if (mem) munmap(mem, NB * FRAME_BYTES); if (fd_ >= 0) close(fd_); }
+  ~RealDev() override { if (ram) munmap(const_cast<uint32_t *>(ram), 4096); if (mem) munmap(mem, NB * FRAME_BYTES); if (cached) munmap(const_cast<uint8_t *>(cached), NB * FRAME_BYTES); if (fd_ >= 0) close(fd_); }
   std::vector<uint8_t> io(uint32_t cmd, const void *in, size_t nin, size_t nout) override {
     const uint32_t oui = 0x001018, sub = 1, hdr[5] = {cmd, uint32_t(std::max(nin, nout)), 20, 0, 0x14E46C77};
     std::vector<uint8_t> d, b;
@@ -101,6 +113,19 @@ class RealDev : public Dev {
     return req(103, b, 0);
   }
  private:
+  // Before anything is asked of the chip: what is written one way, is it read the other, also when the cache still has the old? In 16 places
+  bool same() const {
+    for (uint32_t round = 1; round < 4; round++)
+      for (size_t k = 0; k < 16; k++) {
+        const size_t at = NB * FRAME_BYTES / 16 * k + 4096 * (k % 3), n = 1024;
+        auto *w = reinterpret_cast<volatile uint32_t *>(mem + at);
+        for (size_t i = 0; i < n; i++) w[i] = uint32_t(at + i) * 2654435761u + round;
+        refresh(cached + at, 4 * n);
+        const auto *r = reinterpret_cast<const volatile uint32_t *>(cached + at);
+        for (size_t i = 0; i < n; i++) if (r[i] != uint32_t(at + i) * 2654435761u + round || w[i] != r[i]) return false;
+      }
+    return true;
+  }
   std::vector<uint8_t> req(uint8_t cmd, const std::vector<uint8_t> &body, uint8_t ver) {
     const uint32_t seq = ++seq_;
     nlmsghdr h{uint32_t(20 + body.size()), fam_, NLM_F_REQUEST | NLM_F_ACK, seq, 0};
@@ -147,9 +172,38 @@ class RealDev : public Dev {
 };
 }  // namespace
 
+void Dev::refresh(const uint8_t *p, size_t n) {
+#ifdef __aarch64__
+  // clean and invalidate by address, all the way to the memory; allowed outside the kernel. Nothing is ever written there, so nothing is written back.
+  static const size_t line = [] { uint64_t c; __asm__("mrs %0, ctr_el0" : "=r"(c)); return size_t(4) << (c >> 16 & 15); }();
+  __asm__ volatile("dsb sy" ::: "memory");
+  for (uintptr_t a = reinterpret_cast<uintptr_t>(p) & ~(line - 1), e = reinterpret_cast<uintptr_t>(p) + n; a < e; a += line) __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
+  __asm__ volatile("dsb sy" ::: "memory");
+#else
+  (void)p, (void)n;
+#endif
+}
+
 std::unique_ptr<Dev> open_dev(const std::string &ifname) { return std::make_unique<RealDev>(ifname); }
 
 void Chip::say(const std::string &s) const { fprintf(stderr, "chip: %s\n", s.c_str()); }
+
+// The receive filter's width while recording, three digits for its three stages (docs/notes/14): 110, as the firmware has it for 40 MHz.
+// The 20 MHz one takes 13 dB off HDZero's outermost carriers. SWRX_FILTER=off: as the firmware has it; off,110: each in turn for 10 s, told
+// in the log. In the request's antenna field, which firmware without the filter refuses: only if it said it has one (open()).
+static uint16_t filter() {
+  static const std::vector<std::string> list = [] {
+    std::vector<std::string> v; std::stringstream s(getenv("SWRX_FILTER") ? getenv("SWRX_FILTER") : "");
+    for (std::string x; std::getline(s, x, ',');) if (x == "off" || (x.size() == 3 && x.find_first_not_of("01234567") == x.npos)) v.push_back(x);
+    if (v.empty()) v.push_back("110");
+    return v;
+  }();
+  static size_t last = 0;
+  const size_t i = size_t(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count() / 10) % list.size();
+  if (i != last) fprintf(stderr, "filter %s\n", list[i].c_str()), last = i;
+  const std::string &x = list[i];
+  return x == "off" ? 0 : uint16_t((0x200 | (x[0] - '0') | (x[1] - '0') << 3 | (x[2] - '0') << 6) << 4);
+}
 
 Chip::Reply Chip::cmd(int op, uint32_t total, uint32_t hint, const std::vector<std::pair<uint32_t, uint32_t>> &runs, uint32_t rnd, bool cfg) {
   uint8_t q[140] = {};
@@ -160,7 +214,7 @@ Chip::Reply Chip::cmd(int op, uint32_t total, uint32_t hint, const std::vector<s
   // struct sreq of phase8.c; the offsets as struct.pack in e40.py lays them
   p32(0, KEY), p32(4, uint32_t(op)), p32(8, total), p32(12, d_.bus), p32(16, hint), p32(20, n_ | rnd | (cfg ? 1u << 24 | uint32_t(2 | 1 << 3) << 16 : 0)), p32(24, 0), p32(28, FLOOR);
   p32(32, KEY), p32(36, 0), p32(40, 0);
-  p16(44, uint16_t(st ? o_.window : 400)), p16(46, uint16_t(ant_)), p16(48, 0x40), p16(50, 1), p16(52, 0), p16(54, 0), p16(56, 1);
+  p16(44, uint16_t(st ? o_.window : 400)), p16(46, uint16_t(ant_ | (st && wide_ ? filter() : 0))), p16(48, 0x40), p16(50, 1), p16(52, 0), p16(54, 0), p16(56, 1);
   if (const std::vector<int> g = gains(); !g.empty()) { p16(56, 2); for (size_t i = 0; i < g.size() && i < 14; i++) q[58 + i] = uint8_t(g[i]); }
   p32(72, 0);
   p16(76, uint16_t(st ? limit_ms_ : 0)), q[78] = uint8_t(st ? o_.threshold : 3), q[79] = uint8_t(st ? o_.batch << 1 | int(o_.overlap) : 4), p32(80, 0);
@@ -255,7 +309,7 @@ void Chip::home() {
   catch (const Refused &e) { throw Stuck(std::string("the driver says: ") + e.what()); }
 }
 
-bool Chip::listen(double ms, std::vector<float> &re, std::vector<float> &im, std::vector<std::pair<size_t, size_t>> &pieces) {
+bool Chip::listen(double ms, std::vector<int16_t> &re, std::vector<int16_t> &im, std::vector<std::pair<size_t, size_t>> &pieces) {
   Ring r(1 << 15);
   const double rate = rate_ > 0 ? rate_ : 24.8e6;
   const uint32_t total = std::clamp((uint32_t(ms * 1e-3 * rate / FRAME_SAMPLES) + 3 + 127) & ~127u, 512u, (1u << 15) - 2048);
@@ -269,10 +323,7 @@ bool Chip::listen(double ms, std::vector<float> &re, std::vector<float> &im, std
   re.resize(n * FRAME_SAMPLES), im.resize(re.size());
   Unpacker u(rate);
   u.run(r.mem.data(), n, re.data(), im.data());
-  double a = 0, b = 0;
-  for (size_t i = 0; i < re.size(); i++) a += re[i], b += im[i];
-  a /= double(re.size()), b /= double(re.size());
-  for (size_t i = 0; i < re.size(); i++) re[i] -= float(a), im[i] -= float(b);
+  for (auto *v : {&re, &im}) centre(v->data(), v->size(), mean(v->data(), v->size()));
   size_t from = 0;
   for (Gap g; r.take_gap(re.size(), g); from = size_t(g.at) + 3) if (g.at > from + 1000 + 16) pieces.push_back({from, size_t(g.at) - 16 - from});
   if (re.size() > from + 1000) pieces.push_back({from, re.size() - from});
@@ -289,6 +340,11 @@ void Chip::open() {
     if (e.code == EIO) throw Stuck(e.what());
   }
   if (!ok) throw std::runtime_error("the FPV firmware is not loaded, or not root");
+  // Has it the wider filter? A request without the key: refused with an answer and without touching the radio. Older images know another command
+  // by this number, whose answer does not fit, and say so with an error
+  try { const auto r = d_.io(0x715, z, 4, 44); uint32_t h[2] = {}; if (r.size() >= 44) std::memcpy(h, r.data(), 8); wide_ = h[0] == KEY && h[1] == 2; }
+  catch (const Refused &e) { if (e.code == EIO) throw Stuck(e.what()); wide_ = false; }
+  if (!wide_) say("this firmware has no wider filter: the picture is worse. Load the newer image");
   const uint8_t mpc[8] = {'m', 'p', 'c', 0, 0, 0, 0, 0};
   try { d_.io(2, z, 4, 4), d_.io(263, mpc, 8, 8), d_.io(86, z, 4, 4); }
   catch (const Refused &e) { throw Stuck(std::string("the driver says: ") + e.what()); }
@@ -451,7 +507,17 @@ class Chip::Follower {
     const double t = now();
     for (uint64_t a = pos_; out_ && a < to;) {
       const uint64_t s = a % NB, q = (c_.out_frames_ + a - pos_) % out_->frames, n = std::min({to - a, NB - s, out_->frames - q});
-      std::memcpy(&out_->mem[size_t(q) * FRAME_BYTES], d_.mem + s * FRAME_BYTES, size_t(n) * FRAME_BYTES), a += n;
+      uint8_t *const to_ = &out_->mem[size_t(q) * FRAME_BYTES];
+      const size_t at = s * FRAME_BYTES, bytes = size_t(n) * FRAME_BYTES;
+      bool good = d_.cached && slow_ < 8;
+      if (good) {
+        Dev::refresh(d_.cached + at, bytes), std::memcpy(to_, d_.cached + at, bytes);
+        // its last frame against the memory itself: should the cache ever give something old, it is seen, and eight times is enough
+        good = !std::memcmp(to_ + bytes - FRAME_BYTES, d_.mem + at + bytes - FRAME_BYTES, FRAME_BYTES);
+        if (!good) c_.st_.stale++, slow_++;
+      }
+      if (!good) std::memcpy(to_, d_.mem + at, bytes);
+      a += n;
     }
     seen();
     const uint64_t g = gone();
@@ -509,7 +575,7 @@ class Chip::Follower {
         seen();
         // What was made after the recorder had ended is not worth giving on, and its count says where that is
         to = std::min<uint64_t>(to, 2 + r(LIVE) / FRAME_SAMPLES);
-        if (to <= pos_) { nap(.00025); continue; }
+        if (to <= pos_) { nap(POLL); continue; }
         take_starts();                   // after the frames were seen: whatever lies in them is noted by now
         while (pos_ < to) if (!copy(std::min(to, pos_ + CHUNK))) { overrun(gone()); break; }
       }
@@ -529,6 +595,7 @@ class Chip::Follower {
   std::vector<Start> fresh_;
   std::atomic<bool> done_{false};
   bool frozen_ = false;
+  int slow_ = 0;                         // pieces that came old out of the cache
   std::exception_ptr err_;
   std::thread th_;
 };

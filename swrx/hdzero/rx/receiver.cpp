@@ -15,6 +15,7 @@
 #include <thread>
 
 #include "../hdz/blocks.h"
+#include "../hdz/eight.h"
 #include "../hdz/tables.h"
 
 namespace rx {
@@ -61,32 +62,45 @@ template <class B> class Queue {
 
 template <class V> class Pool {
  public:
-  V get() { std::lock_guard<std::mutex> l(m_); if (v_.empty()) return {}; V v = std::move(v_.back()); v_.pop_back(); return v; }
+  V get() { std::lock_guard<std::mutex> l(m_); if (v_.empty()) return V(); V v = std::move(v_.back()); v_.pop_back(); return v; }
   void put(V v) { std::lock_guard<std::mutex> l(m_); if (v_.size() < 64) v_.push_back(std::move(v)); }
  private:
   std::mutex m_;
   std::vector<V> v_;
 };
 
-// Blocks that two threads read: free again when both are done. The input stage is the only one that asks for blocks, and the
-// only one that keeps any besides the pool, so a count of 1 seen by it stays 1.
-using Shared = std::shared_ptr<std::vector<cf>>;
-class SharedPool {
- public:
-  Shared get() {
-    std::lock_guard<std::mutex> l(m_);
-    for (size_t i = v_.size(); i--;) if (v_[i].use_count() == 1) { Shared s = std::move(v_[i]); v_.erase(v_.begin() + long(i)); return s; }
-    return std::make_shared<std::vector<cf>>();
-  }
-  void put(Shared s) { std::lock_guard<std::mutex> l(m_); if (v_.size() < 64) v_.push_back(std::move(s)); }
- private:
-  std::mutex m_;
-  std::vector<Shared> v_;
-};
+using Block = std::vector<cf>;   // 27 MS/s samples, inside the input stage
 
-struct YBlock { Shared y; bool after_loss = false; };
+// What is known of a block of samples. head, tail: how many at its start and end were not received (filled in, or next to what was)
+struct Kind { bool lost = false, cut = false; size_t head = 0, tail = 0; };   // lost: all of it, told to the front end as such. cut: time was left out before it
+struct YBlock { hdz::Samples y; Kind kind; bool after_loss = false; };
 struct EBlock { std::vector<hdz::EqIn> syms; bool after_loss = false; };
-struct CBlock { std::vector<uint8_t> cells; int row0 = 0, row1 = 0; bool after_loss = false; };
+struct CBlock { std::vector<uint8_t> cells; const hdz::Mode *mode = nullptr; int row0 = 0, row1 = 0; bool after_loss = false; std::shared_ptr<const hdz::Osd> osd; };   // cells: from row0's first
+
+// As the front end keeps them: 16-bit floats, I and Q apart, 16 = full scale
+void to_samples(const cf *y, size_t n, hdz::Samples &out) {
+  using hdz::f4;
+  out.resize(n);
+  const auto eight = [](const float *p, uint16_t *re, uint16_t *im) {
+#ifdef __aarch64__
+    const float32x4x2_t a = vld2q_f32(p), b = vld2q_f32(p + 8);
+    hdz::store8w(re, hdz::to_halves(f4(a.val[0]) * 16.0f, f4(b.val[0]) * 16.0f)), hdz::store8w(im, hdz::to_halves(f4(a.val[1]) * 16.0f, f4(b.val[1]) * 16.0f));
+#else
+    const f4 a = hdz::load4(p), b = hdz::load4(p + 4), c = hdz::load4(p + 8), d = hdz::load4(p + 12);
+    const auto part = [](f4 x, f4 y, int odd) { return odd ? __builtin_shufflevector(x, y, 1, 3, 5, 7) * 16.0f : __builtin_shufflevector(x, y, 0, 2, 4, 6) * 16.0f; };
+    hdz::store8w(re, hdz::to_halves(part(a, b, 0), part(c, d, 0))), hdz::store8w(im, hdz::to_halves(part(a, b, 1), part(c, d, 1)));
+#endif
+  };
+  const float *p = reinterpret_cast<const float *>(y);
+  size_t i = 0;
+  for (; i + 8 <= n; i += 8) eight(p + 2 * i, &out.re[i], &out.im[i]);
+  if (i < n) {
+    float last[16] = {};
+    uint16_t re[8], im[8];
+    std::copy(p + 2 * i, p + 2 * n, last), eight(last, re, im);
+    std::copy(re, re + (n - i), &out.re[i]), std::copy(im, im + (n - i), &out.im[i]);
+  }
+}
 
 constexpr size_t CHUNK = 512;                            // frames read at a time: 15360 samples, 0.6 ms. At 128 handing them from thread
                                                          // to thread took the Switch half a core
@@ -97,8 +111,7 @@ constexpr size_t PIECE = 13000;                           // and the shortest st
 constexpr size_t REST = 4 * MEASURE;                     // without a signal: left out before it is tried again
 constexpr size_t HOLD = 48;                              // samples kept back: a gap may follow that makes them invalid
 constexpr size_t AFTER_START = 3;                        // the first samples after a start can be old ones too (measured: up to 3)
-constexpr double LONG_GAP = 0.00025;                     // s: above this a gap is not filled, only the symbols' places are kept, and the
-                                                         // picture goes: 10 empty symbols gave pictures with more than half of it wrong
+constexpr double LONG_GAP = double(hdz::kLostMost) / 40e6;   // s, 3.3 ms: above this a gap is not filled, only the symbols' places are kept, and the picture goes
 constexpr size_t BEFORE = 12 * hdz::T + hdz::N + 64;     // 27 MS/s samples before a gap its alignment looks at
 constexpr size_t SETTLE = 24 * hdz::T;                    // after time was left out; the equalizer adds 16 symbols of its own
 constexpr size_t NEAR = 2 * hdz::T + hdz::N;             // samples that tell the place on their own (2 symbols)
@@ -106,17 +119,17 @@ constexpr size_t AFTER = 12 * hdz::T + hdz::N + 64;      // and after it
 
 // Samples that wait. New ones are not copied behind them: they are copied in front of the new ones, which are many more.
 struct Waiting {
-  std::vector<float> v;
+  std::vector<int16_t> v;
   size_t a = 0;
   size_t size() const { return v.size() - a; }
-  float *data() { return v.data() + a; }
-  float &operator[](size_t i) { return v[a + i]; }
+  int16_t *data() { return v.data() + a; }
+  int16_t &operator[](size_t i) { return v[a + i]; }
   void drop(size_t n) { a += n; }
   void clear() { a = v.size(); }
-  void join(std::vector<float> &fresh) {   // fresh: from HEAD on. Gets an old buffer in return
+  void join(std::vector<int16_t> &fresh) {   // fresh: from HEAD on. Gets an old buffer in return
     const size_t n = size();
     if (n > HEAD) { v.insert(v.end(), fresh.begin() + long(HEAD), fresh.end()); return; }
-    if (n) std::memcpy(&fresh[HEAD - n], data(), n * sizeof(float));
+    if (n) std::memcpy(&fresh[HEAD - n], data(), n * sizeof(int16_t));
     v.swap(fresh), a = HEAD - n;
   }
 };
@@ -124,15 +137,16 @@ struct Waiting {
 // Everything in front of the front end. Blocks of 27 MS/s samples go to `out`.
 class Input {
  public:
-  Input(Source &s, const Options &o, Stats &st, std::function<void(Shared, bool)> out, std::function<Shared()> buf)
-      : src_(s), o_(o), st_(st), out_(std::move(out)), buf_(std::move(buf)), rs_(o.rate, o.filter), un_(o.rate), raw_(CHUNK * FRAME_BYTES), measured_(!o.measure_rate) {
+  using OutFn = std::function<void(const std::vector<cf> &, const Kind &)>;
+  Input(Source &s, const Options &o, Stats &st, OutFn out)
+      : src_(s), o_(o), st_(st), out_(std::move(out)), rs_(o.rate, o.filter), un_(o.rate), raw_(CHUNK * FRAME_BYTES), measured_(!o.measure_rate) {
     st_.rate = o.rate, un_.fit = o.fit_first;
   }
   void correct(double ppm) { follow_ = ppm; }   // from the sync side's thread, as the next
   void again() { again_ = true; }               // no picture for long: perhaps another transmitter, measure the rate anew
   // One read, as samples, with the gaps in it. The first half of the work, on a thread of its own if there are threads;
   // it touches nothing of the second half (step).
-  struct Raw { std::vector<float> re, im; uint64_t skipped = 0; std::vector<Gap> before, gaps; };
+  struct Raw { std::vector<int16_t> re, im; uint64_t skipped = 0; std::vector<Gap> before, gaps; };
   bool fetch(Raw &r) {
     r.before.clear(), r.gaps.clear(), r.skipped = 0;
     double c = cpu();
@@ -156,7 +170,7 @@ class Input {
   void step(Raw &r) {                   // (takes the samples out of it)
     if (r.skipped) {  // as a gap of whole frames; the samples' count is the writer's
       st_.skipped_frames += r.skipped;
-      for (const Gap &g : r.before) pend_.push_back({re_.size(), std::max(0.0, g.lost), false, g.loose});
+      for (const Gap &g : r.before) pend_.push_back({re_.size(), std::max(0.0, g.lost), false, g.loose, 0, g});
       pend_.push_back({re_.size(), double(r.skipped) * FRAME_SAMPLES, false, .01f}), count_ += r.skipped * FRAME_SAMPLES;
     }
     const size_t at = re_.size(), m = r.re.size() - HEAD;
@@ -169,7 +183,7 @@ class Input {
       const size_t bad = g.bad > 0 ? size_t(g.bad) : size_t(o_.gap_dirty), to = std::min(p + AFTER_START, re_.size());
       for (size_t i = p - std::min(p, bad); i < to; i++) re_[i] = im_[i] = 0;
       after_ = p + AFTER_START - to;
-      pend_.push_back({p, g.lost, false, g.loose});
+      pend_.push_back({p, g.lost, false, g.loose, std::min(p, bad), g});
     }
     count_ += m, st_.samples += m;
     if (rest_) {  // (no signal)
@@ -181,50 +195,51 @@ class Input {
   }
 
  private:
-  struct Pend { size_t at; double lost; bool cut = false; float loose = 1; };
+  struct Pend { size_t at; double lost; bool cut = false; float loose = 1; size_t bad = 0; Gap g{}; };   // bad: samples before it that were no samples. g: as told, until `lost` is by the measured rate
   // (a system call each time, 40 000 a second: only when asked for)
   double cpu() const { return o_.profile ? thread_cpu() : 0; }
   void lap(double &sum, double &c) const { const double t = cpu(); sum += t - c, c = t; }
 
   // the mean of what came, a running mean of some 16 ms, off what comes: the centre carriers are empty, so it costs nothing
-  void dc(float *__restrict re, float *__restrict im, size_t m) {
-    float a = 0, b = 0;
-    for (size_t i = 0; i < m; i++) a += re[i], b += im[i];
-    a /= float(m), b /= float(m);
+  void dc(int16_t *re, int16_t *im, size_t m) {
+    const float a = mean(re, m), b = mean(im, m);
     dcn_ = std::min(dcn_ + 1, 25.f);
     dcr_ += (a - dcr_) / dcn_, dci_ += (b - dci_) / dcn_;
-    const float r = dcr_, q = dci_;
-    for (size_t i = 0; i < m; i++) re[i] -= r, im[i] -= q;
+    centre(re, m, dcr_), centre(im, m, dci_);
   }
 
-  void take(size_t n) {  // n waiting samples through the resampler
+  void take(size_t n, size_t bad = 0) {  // n waiting samples through the resampler, the last `bad` of them zeros
+    const size_t tail = bad ? size_t(double(bad) * OUT_RATE / rs_.rate()) + 1 : 0;
     for (size_t o = 0; o < n;) {
       const size_t m = std::min<size_t>(n - o, 16384);
-      Shared y = buf_();
-      if (y->size() < rs_.room(double(m))) y->resize(rs_.room(double(m)));
-      y->resize(rs_.process(&re_[o], &im_[o], m, y->data()));
+      Block y = buf();
+      if (y.size() < rs_.room(double(m))) y.resize(rs_.room(double(m)));
+      y.resize(rs_.process(&re_[o], &im_[o], m, y.data()));
       o += m;
-      send(std::move(y));
+      const size_t k = y.size();
+      send(std::move(y), {false, false, std::min(k, head_), o >= n ? std::min(k, tail) : 0}), head_ -= std::min(k, head_);
     }
     re_.drop(n), im_.drop(n);
     for (Pend &p : pend_) p.at -= n;
   }
-  void send(Shared y) {
-    if (o_.align) {  // the last BEFORE samples, for the next gap
-      ntail_ += y->size(), recent_.push_back(y);
-      while (ntail_ - recent_.front()->size() >= BEFORE + 64) ntail_ -= recent_.front()->size(), recent_.pop_front();
-    }
-    // If the place was a little off after the cut, the channel's estimate over 32 symbols is good for nothing until
-    // it is through, and what comes out looks like a header: a picture of noise. So nothing counts for that long.
+  Block buf() { if (free_.empty()) return {}; Block b = std::move(free_.back()); free_.pop_back(); return b; }
+  void forget() { for (Block &b : recent_) free_.push_back(std::move(b)); recent_.clear(), ntail_ = 0; }
+  void send(Block y, Kind k) {
+    // If the place was a little off after the cut, the channel's estimate is good for nothing until it is through, and
+    // what comes out looks like a header: a picture of noise. So nothing counts for that long.
     if (cut_) deaf_ = SETTLE;
-    const size_t n = y->size();
+    const size_t n = y.size();
     sent_ += n;
-    if (n) out_(std::move(y), deaf_ > 0), cut_ = false, deaf_ -= std::min(deaf_, n);
+    k.cut = deaf_ > 0;
+    if (n) out_(y, k), cut_ = false, deaf_ -= std::min(deaf_, n);
+    if (!o_.align) { free_.push_back(std::move(y)); return; }
+    ntail_ += n, recent_.push_back(std::move(y));   // the last BEFORE samples, for the next gap
+    while (ntail_ - recent_.front().size() >= BEFORE + 64) ntail_ -= recent_.front().size(), free_.push_back(std::move(recent_.front())), recent_.pop_front();
   }
 
   void go(bool last) {
     double c = cpu();
-    if (again_.exchange(false) && o_.measure_rate) measured_ = false, once_ = true, ntail_ = 0, recent_.clear(), cut_ = true, st_.measured_again++;
+    if (again_.exchange(false) && o_.measure_rate) measured_ = false, once_ = true, forget(), cut_ = true, st_.measured_again++;
     if (!measured_) {
       if (re_.size() < MEASURE && !last) return;
       std::vector<std::pair<size_t, size_t>> pieces;  // between the gaps
@@ -244,13 +259,15 @@ class Input {
       const double r = rs_.rate() * (1 + p * 1e-6);
       rs_.set_rate(r), st_.rate = r, st_.rate_steps++;
     }
-    for (Pend &p : pend_)
+    for (Pend &p : pend_) {
+      if (p.g.us >= 0) p.g.at_rate(rs_.rate()), p.lost = p.g.lost, p.loose = p.g.loose, p.g.us = -1;   // (the chip's own rate is not good enough: Gap)
       if (p.lost > LONG_GAP * rs_.rate()) {  // too long to fill with zeros: whole rounds of the four pilot phases out of it
         const double four = 4 * hdz::T * rs_.rate() / OUT_RATE;
         p.lost -= four * std::floor(p.lost / four - 1), p.cut = true;
       }
+    }
     while (!pend_.empty()) {
-      if (pend_.front().at) { take(pend_.front().at); lap(st_.resample, c); }
+      if (pend_.front().at) { take(pend_.front().at, pend_.front().bad); lap(st_.resample, c); }
       // gaps too close to one another to see symbols between them are taken as one piece of work
       size_t k = 1;
       const size_t need = size_t(double(AFTER) * rs_.rate() / OUT_RATE) + 200;
@@ -266,18 +283,20 @@ class Input {
       float loose = 0;
       for (size_t i = 0; i < k; i++) loose += pend_[i].loose;
       for (size_t i = 0; i < k; i++) {
-        if (i) take(pend_.front().at);
+        if (i) take(pend_.front().at, pend_.front().bad);
         const double told = pend_.front().lost;
         const double used = std::max(0.0, std::max(0.0, told) + o_.gap_add + add * double(pend_.front().loose / loose));
         cut_ |= pend_.front().cut;
-        Shared y = buf_();
-        if (y->size() < rs_.room(used + 1)) y->resize(rs_.room(used + 1));
-        y->resize(rs_.gap(used, y->data()));
-        send(std::move(y));
+        Block y = buf();
+        if (y.size() < rs_.room(used + 1)) y.resize(rs_.room(used + 1));
+        y.resize(rs_.gap(used, y.data()));
+        const size_t k_ = y.size();
+        send(std::move(y), {used > o_.mark_us * 1e-6 * rs_.rate(), false, k_, 0});
+        head_ = size_t(double(AFTER_START + size_t(o_.filter.taps)) * OUT_RATE / rs_.rate()) + 1;   // (what the filter still reads of it)
         if (st_.gaps.size() < 4096) st_.gaps.push_back({told, used});
         pend_.pop_front();
       }
-      ntail_ = 0, recent_.clear();  // what came before it says nothing about the next one until there is enough after it
+      forget();  // what came before it says nothing about the next one until there is enough after it
       lap(st_.resample, c);
     }
     take(re_.size() - (last ? 0 : std::min(re_.size(), std::max(HOLD, size_t(o_.gap_dirty)))));  // the last few: a gap may follow
@@ -291,11 +310,11 @@ class Input {
     // looked for near where the last ones were.
     const auto mod = [](double v) { return v - hdz::T * std::floor(v / hdz::T); };
     const double start = double((sent_ - before) % hdz::T);
-    const cf *tail = recent_.back()->data() + recent_.back()->size() - before;
-    if (recent_.back()->size() < before) {   // over more than one block: in one piece
+    const cf *tail = recent_.back().data() + recent_.back().size() - before;
+    if (recent_.back().size() < before) {   // over more than one block: in one piece
       if (tail_.size() < before) tail_.resize(before);
       size_t left = before;
-      for (size_t i = recent_.size(); i-- && left;) { const auto &b = *recent_[i]; const size_t m = std::min(left, b.size()); left -= m; if (m) std::memcpy(static_cast<void *>(&tail_[left]), b.data() + b.size() - m, m * sizeof(cf)); }
+      for (size_t i = recent_.size(); i-- && left;) { const auto &b = recent_[i]; const size_t m = std::min(left, b.size()); left -= m; if (m) std::memcpy(static_cast<void *>(&tail_[left]), b.data() + b.size() - m, m * sizeof(cf)); }
       tail = tail_.data();
     }
     const Timing a = symbol_timing(tail, before, place_ < 0 ? -1 : mod(place_ - start), 12);
@@ -328,14 +347,14 @@ class Input {
   Source &src_;
   const Options &o_;
   Stats &st_;
-  std::function<void(Shared, bool)> out_;
-  std::function<Shared()> buf_;
+  OutFn out_;
+  std::vector<Block> free_;
   RateResampler rs_;
   Unpacker un_;
   std::vector<uint8_t> raw_;
   Waiting re_, im_;    // unpacked, not resampled yet
   std::deque<Pend> pend_;         // gaps before re_[at]
-  std::deque<Shared> recent_;     // the last blocks sent since the last gap, BEFORE samples of them or more: ntail_
+  std::deque<Block> recent_;      // the last blocks sent since the last gap, BEFORE samples of them or more: ntail_
   size_t ntail_ = 0;
   std::vector<cf> tail_, try_;
   uint64_t fetched_ = 0;          // samples, as count_: the first half's
@@ -343,6 +362,7 @@ class Input {
   double place_ = -1;             // where symbols start, in samples sent modulo a symbol; negative: not known
   bool cut_ = false;              // the next block comes after time was left out: the picture in progress is lost
   size_t deaf_ = 0;
+  size_t head_ = 0;               // 27 MS/s samples that still have to do with the last gap
   size_t after_ = 0, rest_ = 0;   // samples still to be zeroed; to be left out
   float dcr_ = 0, dci_ = 0, dcn_ = 0;
   bool measured_, once_ = false;
@@ -355,17 +375,35 @@ class Input {
 Stats receive(Source &src, const Options &o, const PictureFn &on_picture, const std::atomic<bool> *stop, const std::function<void(const Stats &)> &every_second) {
   Stats st;
   hdz::FrontEnd fe(0.0);
-  fe.set_strips(o.strips);
-  std::vector<uint8_t> own(o.buffer ? 0 : size_t(hdz::W) * hdz::H * 4);
+  fe.set_strips(o.strips), fe.set_doubt(o.hide);
+  std::vector<uint8_t> own(o.buffer ? 0 : size_t(hdz::MAX_W) * hdz::MAX_H * 4);
+  hdz::HideState hidden;               // the blocks' side
+  hdz::HideCount judged;
   uint8_t *rgbx = own.data();          // the picture being made
-  const auto place = [&](int row0) { if (row0 == 0 && o.buffer) rgbx = o.buffer(); };
-  std::atomic<uint64_t> dropped{0}, pictures{0};
-  SharedPool ypool;
+  const auto place = [&](const hdz::Mode &m, int row0) { if (row0 == 0 && o.buffer) rgbx = o.buffer(m); };
+  // rows `from` up to `to` of those a block brought (a multiple of kHideRows from its first), by any thread
+  const auto draw = [&](const hdz::Mode &m, const uint8_t *cells, size_t n, int row0, int from, int to, const hdz::Hide &h) {
+    const size_t u = size_t(from) * size_t(m.units);
+    const hdz::Hide part{h.age + 4 * u, h.shown + size_t(m.unit.cells()) * u, &judged};
+    const size_t skip = std::min(n, size_t(from) * m.row_cells());
+    hdz::decode_rows(m, cells + skip, n - skip, rgbx + size_t(row0 + from) * 8 * size_t(m.w) * 4, 0, to - from, nullptr, o.hide ? &part : nullptr);
+  };
+  std::atomic<uint64_t> dropped{0}, pictures{0}, locks{0};
+  bool was_locked = false;
+  Pool<hdz::Samples> spool;
   Pool<std::vector<hdz::EqIn>> epool;
   Pool<std::vector<uint8_t>> cpool;
   std::mutex sm;  // the front end's status for every_second
   hdz::Status shown{};
   const auto running = [&] { return !stop || !*stop; };
+
+  const auto block = [&](const std::vector<cf> &y, const Kind &k) {
+    YBlock b{spool.get(), k, k.cut};
+    to_samples(y.data(), y.size(), b.y);
+    if (!k.lost)   // nothing at all in a hole: what belongs there is worked out (hdz/holes.h)
+      for (auto *v : {&b.y.re, &b.y.im}) std::fill_n(v->begin(), k.head, uint16_t(0)), std::fill_n(v->end() - long(k.tail), k.tail, uint16_t(0));
+    return b;
+  };
 
   // the front end's side, and the clock: its reading, once it has settled, goes back into the rate
   Input *input = nullptr;
@@ -373,10 +411,13 @@ Stats receive(Source &src, const Options &o, const PictureFn &on_picture, const 
   double ppm = 0;
   int readings = 0;
   const auto sync = [&](YBlock &b, std::vector<hdz::EqIn> &out) {
-    fe.push_sync(b.y->data(), b.y->size(), out);
-    seen += b.y->size();
+    const size_t n = b.y.size();
+    fe.hole(0, b.kind.head), fe.hole(n - b.kind.tail, n);
+    fe.push_sync(b.y, out, nullptr, {0, b.kind.lost ? n : 0});
+    seen += b.y.size();
     const hdz::Status s = fe.status();
     { std::lock_guard<std::mutex> l(sm); shown = s; }
+    locks += s.locked && !was_locked, was_locked = s.locked;
     // (not by the lock: with a clock 300 ppm off the front end locks and loses it again and again)
     if (s.frames != had) had = s.frames, held = seen;
     else if (seen - held > 27000000 * 6 / 10) held = seen, input->again();
@@ -397,17 +438,18 @@ Stats receive(Source &src, const Options &o, const PictureFn &on_picture, const 
     std::vector<std::vector<hdz::EqIn>> done;
     double c = 0;
     const auto lap = [&](double &sum) { const double t = thread_cpu(); sum += t - c, c = t; };
-    const hdz::FrontEnd::FrameFn cells = [&](const uint8_t *p, size_t n, int r0, int r1) {
+    const hdz::FrontEnd::FrameFn cells = [&](const uint8_t *p, size_t n, const hdz::Mode &m, int r0, int r1) {
       lap(st.equalize);
-      place(r0);
-      hdz::decode_rows(p, n, rgbx, r0, r1);
+      place(m, r0);
+      draw(m, p, n, r0, 0, r1 - r0, hidden.from(m, r0, r1));
       lap(st.blocks);
-      if (r1 == hdz::ROWS) pictures++;
-      on_picture(rgbx, r0, r1, p, n);
+      if (r1 == m.rows) pictures++;
+      if (o.osd && !r0 && r1 == m.rows) o.osd(rgbx, m, fe.osd());
+      on_picture(rgbx, m, r0, r1, p, n);
       c = thread_cpu();
     };
     std::vector<YBlock> blocks;
-    Input in(src, o, st, [&](Shared y, bool cut) { blocks.push_back({std::move(y), cut}); }, [&] { return ypool.get(); });
+    Input in(src, o, st, [&](const std::vector<cf> &y, const Kind &k) { blocks.push_back(block(y, k)); });
     input = &in;
     Input::Raw raw;
     for (bool more = true; more && running();) {
@@ -424,7 +466,7 @@ Stats receive(Source &src, const Options &o, const PictureFn &on_picture, const 
         lap(st.equalize);
         for (auto &v : done) epool.put(std::move(v));
         done.clear();
-        ypool.put(std::move(b.y));
+        spool.put(std::move(b.y));
       }
       blocks.clear();
     }
@@ -442,7 +484,7 @@ Stats receive(Source &src, const Options &o, const PictureFn &on_picture, const 
         loss |= b.after_loss;
         e.syms = epool.get(), e.syms.clear();
         sync(b, e.syms);
-        ypool.put(std::move(b.y));
+        spool.put(std::move(b.y));
         if (e.syms.empty()) { epool.put(std::move(e.syms)); continue; }
         e.after_loss = loss, loss = false;
         if (!eq.push(std::move(e))) dropped++;
@@ -452,11 +494,12 @@ Stats receive(Source &src, const Options &o, const PictureFn &on_picture, const 
     });
     std::thread te([&] { pthread_setname_np(pthread_self(), "hd-equalize");
       std::vector<std::vector<hdz::EqIn>> done;
-      const hdz::FrontEnd::FrameFn cells = [&](const uint8_t *p, size_t n, int r0, int r1) {
+      std::shared_ptr<const hdz::Osd> osd;   // the data link's screen belongs to this thread: a copy for the blocks', a new one when it changed
+      const hdz::FrontEnd::FrameFn cells = [&](const uint8_t *p, size_t n, const hdz::Mode &m, int r0, int r1) {
         CBlock b;
-        b.cells = cpool.get(), b.cells.resize(n), b.row0 = r0, b.row1 = r1;
-        const size_t from = std::min(n, size_t(r0) * hdz::UNITS * hdz::UNIT);
-        std::copy(p + from, p + n, b.cells.begin() + long(from));
+        b.cells = cpool.get(), b.cells.assign(p, p + n), b.mode = &m, b.row0 = r0, b.row1 = r1;
+        if (o.osd && (!osd || osd->serial != fe.osd().serial)) osd = std::make_shared<hdz::Osd>(fe.osd());
+        b.osd = osd;
         if (!cq.push(std::move(b))) dropped++;
       };
       for (EBlock b; eq.pop(b);) {
@@ -468,13 +511,14 @@ Stats receive(Source &src, const Options &o, const PictureFn &on_picture, const 
       cq.end();
       st.th_equalize = thread_cpu();
     });
-    // two threads take the rows of a picture one by one
+    // two threads take the rows of a picture, as many at a time as are judged together
     std::mutex hm;
     std::condition_variable hcv;
     const CBlock *job = nullptr;
+    hdz::Hide memory{};
     bool helping = false, quit = false;
     std::atomic<int> next{0};
-    const auto rows = [&](const CBlock &b) { for (int r; (r = next.fetch_add(1)) < b.row1;) hdz::decode_rows(b.cells.data(), b.cells.size(), rgbx, r, r + 1); };
+    const auto rows = [&](const CBlock &b) { for (int r, n = b.row1 - b.row0; (r = next.fetch_add(hdz::kHideRows)) < n;) draw(*b.mode, b.cells.data(), b.cells.size(), b.row0, r, std::min(n, r + hdz::kHideRows), memory); };
     std::thread helper([&] { pthread_setname_np(pthread_self(), "hd-blocks2");
       std::unique_lock<std::mutex> l(hm);
       for (;;) {
@@ -489,14 +533,15 @@ Stats receive(Source &src, const Options &o, const PictureFn &on_picture, const 
     });
     std::thread tb([&] { pthread_setname_np(pthread_self(), "hd-blocks");
       for (CBlock b; cq.pop(b);) {
-        next = b.row0;
-        place(b.row0);
+        next = 0, memory = hidden.from(*b.mode, b.row0, b.row1);
+        place(*b.mode, b.row0);
         const bool big = b.row1 - b.row0 > 10;
         if (big) { { std::lock_guard<std::mutex> l(hm); job = &b; } hcv.notify_all(); }
         rows(b);
         if (big) { std::unique_lock<std::mutex> l(hm); job = nullptr; hcv.wait(l, [&] { return !helping; }); }
-        if (b.row1 == hdz::ROWS) pictures++;
-        on_picture(rgbx, b.row0, b.row1, b.cells.data(), b.cells.size());
+        if (b.row1 == b.mode->rows) pictures++;
+        if (b.osd && !b.row0 && b.row1 == b.mode->rows) o.osd(rgbx, *b.mode, *b.osd);
+        on_picture(rgbx, *b.mode, b.row0, b.row1, b.cells.data(), b.cells.size());
         cpool.put(std::move(b.cells));
       }
       { std::lock_guard<std::mutex> l(hm); quit = true; }
@@ -505,7 +550,7 @@ Stats receive(Source &src, const Options &o, const PictureFn &on_picture, const 
     });
     const double c0 = thread_cpu();
     pthread_setname_np(pthread_self(), "hd-resample");
-    Input in(src, o, st, [&](Shared y, bool cut) { if (!yq.push(YBlock{std::move(y), cut})) dropped++; }, [&] { return ypool.get(); });
+    Input in(src, o, st, [&](const std::vector<cf> &y, const Kind &k) { if (!yq.push(block(y, k))) dropped++; });
     input = &in;
     uint64_t told = 0;
     // unpacking on its own thread: with the resampler behind it on one it took 97 % of a core of the Switch
@@ -521,7 +566,7 @@ Stats receive(Source &src, const Options &o, const PictureFn &on_picture, const 
       in.step(r);
       if (every_second && st.samples - told > uint64_t(st.rate * o.report_s)) {
         told = st.samples;
-        st.pictures = pictures, st.dropped_blocks = dropped;
+        st.pictures = pictures, st.dropped_blocks = dropped, st.judged = judged.blocks, st.bad = judged.bad, st.locks = locks;
         { std::lock_guard<std::mutex> l(sm); st.st = shown; }
         every_second(st);
       }
@@ -531,7 +576,7 @@ Stats receive(Source &src, const Options &o, const PictureFn &on_picture, const 
     st.th_input = thread_cpu() - c0;
     tu.join(), ts.join(), te.join(), tb.join(), helper.join();
   }
-  st.st = fe.status(), st.pictures = pictures, st.dropped_blocks = dropped;
+  st.st = fe.status(), st.pictures = pictures, st.dropped_blocks = dropped, st.judged = judged.blocks, st.bad = judged.bad, st.locks = locks;
   return st;
 }
 

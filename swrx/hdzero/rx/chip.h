@@ -25,6 +25,9 @@ struct Dev {
   virtual ~Dev() = default;
   virtual std::vector<uint8_t> io(uint32_t cmd, const void *in, size_t nin, size_t nout) = 0;  // throws Refused
   uint8_t *mem = nullptr;
+  const uint8_t *cached = nullptr;         // the same memory through the processor's cache, if the kernel module offers it: many times quicker to read, but
+                                           // old until refresh() has thrown away what the cache has of it. Nothing may be written there
+  static void refresh(const uint8_t *p, size_t n);
   volatile uint32_t *ram = nullptr;
   uint32_t bus = 0;
 };
@@ -43,7 +46,7 @@ struct ChipOptions {
 };
 
 struct ChipStats {
-  std::atomic<uint64_t> streams{0}, overruns{0}, frames_lost{0}, starts{0}, missed{0}, stalls{0}, retries{0}, gaps_lost{0}, filled{0};
+  std::atomic<uint64_t> streams{0}, overruns{0}, frames_lost{0}, starts{0}, missed{0}, stalls{0}, retries{0}, gaps_lost{0}, filled{0}, stale{0};   // stale: pieces that came old out of the cache, and were read again the slow way
   std::atomic<uint32_t> behind{0};       // most frames the reader was ever behind, of 32768
   std::atomic<int> least_lead{1 << 20};
   std::atomic<double> copy_s{0}, longest_ms{0}, pause_ms{0};   // copying; longest pass; longest time between two recordings
@@ -69,9 +72,10 @@ class Chip {
   int cut() const { return cut_; }
   static constexpr int MAX_CUT = 18;     // the whole ladder, some 55 dB
   // One recording of so many ms, as samples (+-1 = full scale) and the stretches between its gaps. False: none came of it
-  bool listen(double ms, std::vector<float> &re, std::vector<float> &im, std::vector<std::pair<size_t, size_t>> &pieces);
+  bool listen(double ms, std::vector<int16_t> &re, std::vector<int16_t> &im, std::vector<std::pair<size_t, size_t>> &pieces);
   const ChipStats &stats() const { return st_; }
   double rate() const { return rate_; }
+  bool wide() const { return wide_; }
   const std::vector<std::pair<int, int>> &runs() const { return runs_; }
  private:
   struct Reply { uint32_t x[27]; uint8_t tail[148]; };
@@ -99,6 +103,7 @@ class Chip {
   std::atomic<bool> next_{false};        // end this recording: the next one is asked for differently
   uint32_t n_ = 0, tsf_ = 0, limit_ms_ = 0;
   double rate_ = 0;
+  bool wide_ = false;                    // the firmware has the wider receive filter
   // the stream as the receiver counts it
   uint64_t out_frames_ = 0;              // frames given to the ring
   uint64_t air_ = 0;                     // samples, those we were too slow for included

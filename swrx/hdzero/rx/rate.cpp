@@ -5,16 +5,19 @@
 #include <numbers>
 #include <stdexcept>
 
-#ifdef __aarch64__
+#if defined(__aarch64__) && !defined(RX_PLAIN)
 #include <arm_neon.h>
+#define RX_NEON
 #endif
 
 #include "../hdz/tables.h"
-#include "../hdz/vec.h"
 
 namespace rx {
 
 using hdz::CP, hdz::N, hdz::T;
+
+constexpr int ONE = 16384, BITS = 28;   // a tap of 1; the bits after the point of a sum of taps times samples: UNIT x ONE = 1
+static_assert(int64_t(UNIT) * ONE == 1 << BITS);
 
 static double i0(double x) {
   double s = 1, t = 1;
@@ -22,7 +25,7 @@ static double i0(double x) {
   return s;
 }
 
-RateResampler::RateResampler(double in_rate, FilterSpec f) : taps_(f.taps), phases_(f.interpolate ? 64 : 256), linear_(f.interpolate), h_(size_t(phases_ + 1) * size_t(f.taps) * (f.interpolate ? 2 : 1)), re_(size_t(f.taps + BLOCK)), im_(size_t(f.taps + BLOCK)), fill_(f.taps / 2) {
+RateResampler::RateResampler(double in_rate, FilterSpec f) : taps_(f.taps), h_(size_t(PHASES + 1) * size_t(f.taps)), re_(size_t(f.taps) * 4), im_(size_t(f.taps) * 4), fill_(f.taps / 2) {
   if (taps_ != 8 && taps_ != 16 && taps_ != 24 && taps_ != 32 && taps_ != 48 && taps_ != 64) throw std::invalid_argument("taps");
   set_rate(in_rate);
   pos_ = taps_ / 2;  // the first input; before it zeros
@@ -30,89 +33,78 @@ RateResampler::RateResampler(double in_rate, FilterSpec f) : taps_(f.taps), phas
     const double r = t / (taps_ / 2.0), x = std::numbers::pi * f.cut * t;
     return std::abs(r) >= 1 ? 0.0 : f.cut * (std::abs(x) < 1e-9 ? 1.0 : std::sin(x) / x) * i0(f.beta * std::sqrt(1 - r * r)) / i0(f.beta);
   };
-  std::vector<double> a(static_cast<size_t>(taps_)), b(a);
-  const auto row = [&](int p, std::vector<double> &o) {
+  std::vector<double> a(static_cast<size_t>(taps_));
+  for (int p = 0; p <= PHASES; p++) {
     double s = 0;
-    for (int k = 0; k < taps_; k++) s += o[size_t(k)] = tap(k - (taps_ / 2 - 1) - double(p) / phases_);
-    for (double &v : o) v /= s;  // every phase the same at 0 Hz
-  };
-  row(0, a);
-  const int w = linear_ ? 2 : 1;
-  for (int p = 0; p <= phases_; p++, a = b) {
-    row(p + 1, b);
-    for (int k = 0; k < taps_; k++) {
-      h_[size_t(w * p * taps_ + k)] = float(a[size_t(k)]);
-      if (linear_) h_[size_t((w * p + 1) * taps_ + k)] = float(b[size_t(k)] - a[size_t(k)]);
-    }
+    for (int k = 0; k < taps_; k++) s += a[size_t(k)] = tap(k - (taps_ / 2 - 1) - double(p) / PHASES);
+    int16_t *const h = &h_[size_t(p * taps_)];
+    int sum = 0;
+    for (int k = 0; k < taps_; k++) sum += h[k] = int16_t(std::lround(a[size_t(k)] / s * ONE));
+    *std::max_element(h, h + taps_) += int16_t(ONE - sum);   // every phase exactly the same at 0 Hz
   }
 }
 
-template <int TAPS, bool LINEAR> size_t RateResampler::run(cf *out) {
-  using hdz::f4, hdz::load4;
-  if (!LINEAR && pos_ >= 0) {  // the place in 1/2^32 samples: whole part and phase without a conversion
-    const uint64_t step = uint64_t(std::llround(step_ * 4294967296.0)), from = uint64_t(std::llround(pos_ * 4294967296.0));
-    const uint64_t end = uint64_t(std::max(0, fill_ - TAPS / 2)) << 32;
-    const float *const H = h_.data(), *const R = re_.data() - TAPS / 2 + 1, *const I = im_.data() - TAPS / 2 + 1;
-    uint64_t p = from;
-    float *o = reinterpret_cast<float *>(out);
-    for (; p < end; p += step, o += 2) {
-      const size_t i = size_t(p >> 32), ph = size_t(((p & 0xFFFFFFFF) + (1u << 23)) >> 24);
-      const float *h = H + ph * TAPS, *xr = R + i, *xi = I + i;
-      f4 c = load4(h), r = c * load4(xr), q = c * load4(xi);
-      for (int k = 4; k < TAPS; k += 4) c = load4(h + k), r += c * load4(xr + k), q += c * load4(xi + k);
-#ifdef __aarch64__
-      const float32x4_t s = vpaddq_f32(float32x4_t(r), float32x4_t(q));
-      vst1_f32(o, vpadd_f32(vget_low_f32(s), vget_high_f32(s)));
-#else
-      o[0] = hdz::sum4(r), o[1] = hdz::sum4(q);
+template <int TAPS> size_t RateResampler::run(const int16_t *re, const int16_t *im, int fill, cf *out) {
+  // the place in 1/2^32 samples: whole part and phase without a conversion
+  const uint64_t step = uint64_t(std::llround(step_ * 4294967296.0)), from = uint64_t(std::llround(pos_ * 4294967296.0));
+  const uint64_t end = uint64_t(std::max(0, fill - TAPS / 2)) << 32;
+  const int16_t *const H = h_.data(), *const R = re - TAPS / 2 + 1, *const I = im - TAPS / 2 + 1;
+  uint64_t p = from;
+  float *o = reinterpret_cast<float *>(out);
+#ifdef RX_NEON
+  // four outputs at a time: their sums are added up together
+  for (; p + 3 * step < end; o += 8) {
+    int32x4_t r[4], q[4];
+    for (int j = 0; j < 4; j++, p += step) {
+      const size_t i = size_t(p >> 32);
+      const int16_t *const h = H + (((p & 0xFFFFFFFF) + (1u << 23)) >> 24) * TAPS, *const xr = R + i, *const xi = I + i;
+      int16x8_t c = vld1q_s16(h), a = vld1q_s16(xr), b = vld1q_s16(xi);
+      r[j] = vmlal_high_s16(vmull_s16(vget_low_s16(a), vget_low_s16(c)), a, c), q[j] = vmlal_high_s16(vmull_s16(vget_low_s16(b), vget_low_s16(c)), b, c);
+      for (int k = 8; k < TAPS; k += 8) {
+        c = vld1q_s16(h + k), a = vld1q_s16(xr + k), b = vld1q_s16(xi + k);
+        r[j] = vmlal_high_s16(vmlal_s16(r[j], vget_low_s16(a), vget_low_s16(c)), a, c), q[j] = vmlal_high_s16(vmlal_s16(q[j], vget_low_s16(b), vget_low_s16(c)), b, c);
+      }
+    }
+    const float32x4_t x = vcvtq_n_f32_s32(vpaddq_s32(vpaddq_s32(r[0], r[1]), vpaddq_s32(r[2], r[3])), BITS);
+    const float32x4_t y = vcvtq_n_f32_s32(vpaddq_s32(vpaddq_s32(q[0], q[1]), vpaddq_s32(q[2], q[3])), BITS);
+    vst1q_f32(o, vzip1q_f32(x, y)), vst1q_f32(o + 4, vzip2q_f32(x, y));
+  }
 #endif
-    }
-    const size_t n = size_t(o - reinterpret_cast<float *>(out)) / 2;
-    pos_ += double(n) * step_;
-    return n;
+  for (; p < end; p += step, o += 2) {
+    const size_t i = size_t(p >> 32);
+    const int16_t *const h = H + (((p & 0xFFFFFFFF) + (1u << 23)) >> 24) * TAPS, *const xr = R + i, *const xi = I + i;
+    int32_t r = 0, q = 0;
+    for (int k = 0; k < TAPS; k++) r += h[k] * xr[k], q += h[k] * xi[k];
+    o[0] = float(r) * (1.0f / (1 << BITS)), o[1] = float(q) * (1.0f / (1 << BITS));
   }
-  size_t n = 0;
-  double pos = pos_;
-  const float *const H = h_.data(), *const R = re_.data(), *const I = im_.data();
-  for (; int(pos) + TAPS / 2 < fill_; pos += step_) {
-    const int i = int(pos);
-    const float m = float(pos - i) * (LINEAR ? 64.0f : 256.0f);
-    const int p = int(LINEAR ? m : m + 0.5f);
-    const float *h = H + (LINEAR ? 2 * p : p) * TAPS, *xr = R + (i - TAPS / 2 + 1), *xi = I + (i - TAPS / 2 + 1);
-    f4 r0 = {}, i0 = {}, r1 = {}, i1 = {};
-    const float fr = m - float(p);
-    const f4 mu = {fr, fr, fr, fr};
-    for (int k = 0; k < TAPS; k += 8) {
-      f4 c0 = load4(h + k), c1 = load4(h + k + 4);
-      if (LINEAR) c0 += mu * load4(h + TAPS + k), c1 += mu * load4(h + TAPS + k + 4);
-      r0 += c0 * load4(xr + k), i0 += c0 * load4(xi + k);
-      r1 += c1 * load4(xr + k + 4), i1 += c1 * load4(xi + k + 4);
-    }
-    out[n++] = {hdz::sum4(r0 + r1), hdz::sum4(i0 + i1)};
-  }
-  pos_ = pos;
+  const size_t n = size_t(o - reinterpret_cast<float *>(out)) / 2;
+  pos_ += double(n) * step_;
   return n;
 }
 
-size_t RateResampler::process(const float *re, const float *im, size_t n, cf *out) {
-  size_t got = 0;
-  while (n) {
-    const size_t m = std::min(n, re_.size() - size_t(fill_));
-    std::copy(re, re + m, re_.begin() + fill_), std::copy(im, im + m, im_.begin() + fill_);
-    fill_ += int(m), re += m, im += m, n -= m;
-    got += taps_ == 8 ? run<8>(out + got) : taps_ == 16 ? run<16>(out + got) : taps_ == 24 ? run<24>(out + got) : taps_ == 32 ? run<32>(out + got) : taps_ == 48 ? run<48>(out + got) : run<64>(out + got);
-    // keep what the next output still reads, and one more: gap() may step back half a sample
-    const int drop = std::max(0, std::min(fill_, int(pos_) - taps_ / 2));
-    if (drop) {
-      std::copy(re_.begin() + drop, re_.begin() + fill_, re_.begin()), std::copy(im_.begin() + drop, im_.begin() + fill_, im_.begin());
-      fill_ -= drop, pos_ -= drop;
-    }
-  }
+size_t RateResampler::run(const int16_t *re, const int16_t *im, int fill, cf *out) {
+  return taps_ == 8 ? run<8>(re, im, fill, out) : taps_ == 16 ? run<16>(re, im, fill, out) : taps_ == 24 ? run<24>(re, im, fill, out) : taps_ == 32 ? run<32>(re, im, fill, out) : taps_ == 48 ? run<48>(re, im, fill, out) : run<64>(re, im, fill, out);
+}
+
+// The first few behind those kept, for the outputs that need both; the rest is read where it lies
+size_t RateResampler::process(const int16_t *re, const int16_t *im, size_t n, cf *out) {
+  const int kept = fill_, m = int(std::min(n, size_t(2 * taps_)));
+  std::copy(re, re + m, re_.begin() + fill_), std::copy(im, im + m, im_.begin() + fill_);
+  fill_ += m;
+  size_t got = run(re_.data(), im_.data(), fill_, out);
+  const bool more = n > size_t(m);
+  if (more) pos_ -= kept, fill_ = int(n), got += run(re, im, fill_, out + got);
+  // keep what the next output still reads, and one more: gap() may step back half a sample
+  const int drop = std::max(0, std::min(fill_, int(pos_) - taps_ / 2));
+  if (more) std::copy(re + drop, re + fill_, re_.begin()), std::copy(im + drop, im + fill_, im_.begin());
+  else if (drop) std::copy(re_.begin() + drop, re_.begin() + fill_, re_.begin()), std::copy(im_.begin() + drop, im_.begin() + fill_, im_.begin());
+  fill_ -= drop, pos_ -= drop;
   return got;
 }
 
 size_t RateResampler::gap(double lost, cf *out) {
-  static const std::vector<float> zero(1024, 0.0f);
+  // one step of the converter up or down instead of zeros: a run of zeros can look like a header (hdz/frontend.h placeholders)
+  static const std::vector<int16_t> zero = [] { std::vector<int16_t> z(1024); uint32_t s = 1; for (int16_t &v : z) s = s * 1664525u + 1013904223u, v = s >> 31 ? UNIT / 2048 : -UNIT / 2048; return z; }();
   const int64_t n = std::max<int64_t>(0, std::llround(lost));
   size_t got = 0;
   for (int64_t k = n; k > 0; k -= 1024) got += process(zero.data(), zero.data(), size_t(std::min<int64_t>(k, 1024)), out + got);
@@ -255,7 +247,7 @@ ClockGuess estimate_clock(const cf *y, const std::vector<std::pair<size_t, size_
   return g;
 }
 
-double estimate_rate(const float *re, const float *im, const std::vector<std::pair<size_t, size_t>> &pieces, double nominal, double *quality) {
+double estimate_rate(const int16_t *re, const int16_t *im, const std::vector<std::pair<size_t, size_t>> &pieces, double nominal, double *quality) {
   double rate = nominal;
   for (int round = 0; round < 3; round++) {
     std::vector<cf> y;
